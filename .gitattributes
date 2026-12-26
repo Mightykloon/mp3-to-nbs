@@ -1,0 +1,2 @@
+# numbers, not text: git must not touch their line ends
+*.f32 binary

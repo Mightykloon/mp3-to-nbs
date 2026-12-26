@@ -1,0 +1,21 @@
+[package]
+name = "mp3-to-nbs"
+version = "0.1.0"
+edition = "2024"
+description = "Turns MP3s into Note Block Studio songs"
+
+[dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "id3v2"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+trim-paths = "all"
+
+# the network is far too slow without optimisation
+[profile.dev]
+opt-level = 2
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
