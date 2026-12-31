@@ -169,9 +169,9 @@ impl Pace {
         let mut now = Self::at_rate(rate, starts, seconds);
         // slower as long as only strays are lost by it, or else faster if there are strikes between the ticks
         let mut slowed = false;
-        // no song is as fast as that: every second or third of these ticks is one
+        // no song is as fast as that: every second, third or so of these ticks is one
         if now.rate > FASTEST
-            && let Some(slower) = [2., 3., 4.].iter().filter_map(|by| at(now.rate / by)).max_by(|a, b| a.surely(starts).total_cmp(&b.surely(starts)))
+            && let Some(slower) = [2., 3., 4., 5., 6.].iter().filter_map(|by| at(now.rate / by)).max_by(|a, b| a.surely(starts).total_cmp(&b.surely(starts)))
         {
             now = slower;
             slowed = true;

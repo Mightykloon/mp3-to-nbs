@@ -162,38 +162,36 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
             song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 4);
         }
     }
-    if crate::lab::num("SHOW", 0.) > 0.
-        && let Some(found) = &pace
-    {
-        let parts = [0.25, 0.333, 0.417, 0.5, 0.583, 0.667, 0.75];
-        let t = std::time::Instant::now();
-        eprintln!("LEFT {:.4} of all", dot(&song.left, &song.left) / energy);
-        let gains = song.between(&bank, found, &parts);
-        eprintln!("GAINS {} in {:.1?}", parts.iter().zip(&gains).map(|(p, g)| format!("{p}: {:.4}", g)).collect::<Vec<_>>().join("  "), t.elapsed());
-    }
     if let Some(found) = &mut pace
         && let Some(by) = found.missing(&song.soft_starts(&bank, loud))
         && let Some(faster) = found.faster(by)
     {
         *found = faster;
     }
-    for (i, round) in LAST.iter().enumerate() {
-        if !progress(0.6 + 0.08 * i as f32) {
-            return Heard::Stopped;
+    for turn in 0..2 {
+        for (i, round) in LAST.iter().enumerate() {
+            if !progress(0.6 + 0.04 * (3 * turn + i) as f32) {
+                return Heard::Stopped;
+            }
+            let floor = loud * round.floor;
+            song.find(&bank, floor, round);
+            song.only_new_ticks(pace.as_ref());
+            song.improve(&bank, floor, round.share, 0);
+            song.improve(&bank, floor, round.share, 12);
+            if let Some(pace) = &mut pace {
+                pace.follow(&song.starts(&bank));
+            }
+            song.only_ticks(&bank, pace.as_ref());
+            song.improve(&bank, floor, round.share, 4);
+            if i < 2 {
+                song.tune(&mut bank, 9000, 1.5, 0.125);
+                song.improve(&bank, floor, round.share, 2);
+            }
         }
-        let floor = loud * round.floor;
-        song.find(&bank, floor, round);
-        song.only_new_ticks(pace.as_ref());
-        song.improve(&bank, floor, round.share, 0);
-        song.improve(&bank, floor, round.share, 12);
-        if let Some(pace) = &mut pace {
-            pace.follow(&song.starts(&bank));
-        }
-        song.only_ticks(&bank, pace.as_ref());
-        song.improve(&bank, floor, round.share, 4);
-        if i < 2 {
-            song.tune(&mut bank, 9000, 1.5, 0.125);
-            song.improve(&bank, floor, round.share, 2);
+        // now that nearly all is found that lies on ticks: is there something between them?
+        match pace.as_ref().filter(|_| turn == 0).and_then(|p| p.faster(song.between(&bank, p)?)) {
+            Some(faster) => pace = Some(faster),
+            None => break,
         }
     }
     for again in 0..3 {
@@ -511,7 +509,7 @@ fn curved(tuned: &[Tuned], exact: bool) -> Vec<f32> {
     let centre: Vec<f32> = (0..KEYS)
         .map(|key| {
             let all: Vec<&Tuned> = (key..tuned.len()).step_by(KEYS).filter(|i| !NOISE.contains(&(i / KEYS)) && i / KEYS != KICK).map(|i| &tuned[i]).collect();
-            let fit = |cents: f32| all.iter().map(|t| t.fit(cents)).sum::<f32>() - 0.005 * (cents - curve[key]).powi(2);
+            let fit = |cents: f32| all.iter().map(|t| t.fit(cents)).sum::<f32>() - 0.002 * (cents - curve[key]).powi(2);
             let tries = all.iter().filter(|_| exact).flat_map(|t| t.fits.iter().map(|f| f.0)).chain([curve[key]]);
             tries.map(|cents| (cents, fit(cents))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
         })
@@ -723,9 +721,9 @@ impl Song {
         song.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, (s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum::<f32>() / loud).sqrt() as f64)).collect()
     }
 
-    /// How much more of the recording is explained if there are also strikes a part of the way between every two ticks, for each of
-    /// some parts. On ticks that are missing it is far more than where nothing begins.
-    fn between(&self, bank: &Bank, pace: &Paces, parts: &[f64]) -> Vec<f32> {
+    /// How many times as many ticks the song has, if it has more than are known. Soft notes on ticks that no loud one is on are found
+    /// by how much more is explained with strikes there than with some a little beside, where nothing begins.
+    fn between(&self, bank: &Bank, pace: &Paces) -> Option<f64> {
         // some of the song is enough: from its middle, as it plays there with all it has
         const LONG: usize = 24 * RATE as usize;
         let from = (self.left.len().saturating_sub(LONG)) / 2;
@@ -742,14 +740,22 @@ impl Song {
             let old: std::collections::HashSet<usize> = strikes.iter().map(|s| s.at).collect();
             song.offer(bank, 0.45);
             // what is left of noise is like noise wherever that is put
-            song.strikes.iter_mut().filter(|s| !old.contains(&s.at)).for_each(|s| s.notes.retain(|n| !DRUMS.contains(&(n.0 / KEYS)) && !is_effect(n.0)));
+            song.strikes.iter_mut().filter(|s| !old.contains(&s.at)).for_each(|s| s.notes.retain(|n| !DRUMS.contains(&(n.0 / KEYS)) && n.0 / KEYS < ORB));
             let times: Vec<Option<(f64, f64, f64)>> = song.strikes.iter().map(|s| (!old.contains(&s.at)).then_some((s.at as f64 / 2., 0.006 * RATE as f64, 0.003 * RATE as f64))).collect();
             song.retime(bank, &times);
             (0..12).for_each(|_| song.settle(bank, 0));
             dot(&song.left, &song.left)
         };
         let without = explained(None);
-        parts.iter().map(|part| (without - explained(Some(*part))) / without).collect()
+        let gain = |part: f64| without - explained(Some(part));
+        let [quarter, third, half, two_thirds, three_quarters] = [1. / 4., 1. / 3., 1. / 2., 2. / 3., 3. / 4.].map(gain);
+        let twice = half / quarter.max(three_quarters).max(1e-9);
+        // a swinging song may have only the last of three
+        let thrice = third.max(two_thirds) / half.max(quarter.min(three_quarters)).max(1e-9);
+        if crate::lab::num("SHOW", 0.) > 0. {
+            eprintln!("between: twice {twice:.2} thrice {thrice:.2}");
+        }
+        if twice > 1.3 { Some(2.) } else { (thrice > 1.3).then_some(3.) }
     }
 
     /// Gives every strike the notes that are played up to `seconds` from it, silent so far. A soft note that comes back on every tick
