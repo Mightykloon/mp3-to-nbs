@@ -1,5 +1,6 @@
 //! Reads an MP3 (or WAV) into samples.
 
+use crate::signal::dot;
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -103,7 +104,7 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     (0..(x.len() as u64 * up as u64 / down as u64) as usize)
         .map(|i| {
             let at = i * down;
-            padded[at / up..][..taps].iter().zip(&filters[at % up]).map(|(a, b)| a * b).sum()
+            dot(&padded[at / up..][..taps], &filters[at % up])
         })
         .collect()
 }

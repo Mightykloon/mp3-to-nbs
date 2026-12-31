@@ -183,10 +183,10 @@ These two numbers are from an older version. Since then it is counted note by no
 | | of the notes written, right | of the real notes, found |
 |---|---|---|
 | Ambient Caves | 99% | 96% |
-| Abstract Ringing | 98% | 95% |
+| Abstract Ringing | 99% | 96% |
 
-In made-up songs that also play some of the game's other sounds it is less sure: of six, two came out almost complete, two with many
-wrong or missing notes, and two weren't recognised as note blocks at all. Voices are left out. No program hears every note in a
+In made-up songs that also play some of the game's other sounds it is less sure: of six that nothing was adjusted to, four came out
+almost complete, and two with about one in ten to one in five notes wrong or missing. Voices are left out. No program hears every note in a
 finished mix.
 
 ## [ how to build it ]

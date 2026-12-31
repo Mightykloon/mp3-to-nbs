@@ -8,8 +8,9 @@ use crate::audio::{Audio, resample};
 use crate::nbs::{Block, MIDDLE};
 use crate::pace::Paces;
 use crate::signal::{Fft, add, dot, faster, together};
+use crate::ears::Ears;
 use crate::effects::{self, Effect};
-use crate::sounds::{BELL, INSTRUMENTS, Library, ORB, ORB_FILE, ORB_IS_HIGHER};
+use crate::sounds::{self, BELL, INSTRUMENTS, Library, ORB, ORB_FILE, ORB_IS_HIGHER};
 use crate::tempo::{FASTEST, Grid};
 use crate::transcribe::{Drum, Hit, Music, Note};
 
@@ -68,6 +69,9 @@ pub enum Heard {
 /// What may be left of a loud other sound because it isn't quite as it is known, as a share of its energy.
 const INEXACT: f32 = 0.003;
 
+/// If more than this share of a recording is unexplained with all the sounds that were found, there are others.
+const REST: f32 = 0.06;
+
 /// The instruments that are noise: bass drum, snare and click.
 const DRUMS: std::ops::RangeInclusive<usize> = 2..=4;
 
@@ -79,8 +83,10 @@ fn is_effect(i: usize) -> bool {
 /// Every instrument's sound on every key: number `instrument * KEYS + key`.
 struct Bank {
     count: usize,
-    /// Exactly in tune.
-    pure: Vec<Vec<f32>>,
+    /// Every instrument's sound as its file has it, at [`sounds::RATE`].
+    files: Vec<Vec<f32>>,
+    /// How long each wave is until it has died away.
+    lengths: Vec<usize>,
     /// How many hundredths of a semitone the recording's are off.
     cents: Vec<f32>,
     /// As the recording has them, beginning on a sample and half a sample later.
@@ -141,12 +147,23 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
     // is there much that no note block explains?
     if !clear(&begun) || dot(&begun.song.left, &begun.song.left) > 0.15 * energy {
         let sure = clear(&begun);
-        match effects::find(audio, library, &|p| progress(0.4 + 0.1 * p)) {
+        let ears = Ears::new(library);
+        match effects::find(audio, &ears, false, &|p| progress(0.4 + 0.1 * p)) {
             effects::Found::Stopped => return Heard::Stopped,
             effects::Found::NoNotes if !sure => return Heard::Other,
             effects::Found::Effects(found) if !found.is_empty() || !sure => {
                 own = found;
-                let Some(again) = begin(&whole, library, &own, &|p| progress(0.5 + 0.1 * p)) else { return Heard::Stopped };
+                let Some(mut again) = begin(&whole, library, &own, &|p| progress(0.5 + 0.03 * p)) else { return Heard::Stopped };
+                // sounds that others drown show in what is left without these
+                if dot(&again.song.left, &again.song.left) > REST * energy {
+                    let effects::Found::Effects(mut more) = effects::find(&again.song.rest(), &ears, true, &|p| progress(0.53 + 0.05 * p)) else { return Heard::Stopped };
+                    more.retain(|m| own.iter().all(|o| o.file != m.file));
+                    if !more.is_empty() {
+                        own.extend(more);
+                        let Some(with) = begin(&whole, library, &own, &|p| progress(0.58 + 0.02 * p)) else { return Heard::Stopped };
+                        again = with;
+                    }
+                }
                 if crate::lab::num("SHOW", 0.) > 0. {
                     eprintln!("again: pace {:?} explained {:.3} good {} left {:.3}", again.pace.as_ref().map(|p| p.sure()), again.song.explained(&whole), again.good, dot(&again.song.left, &again.song.left) / energy);
                 }
@@ -218,6 +235,11 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
         if again == 0 {
             song.tune(&mut bank, 9000, 1., 0.125);
             song.settle(&bank, 2);
+            let changed = (0..3).map(|_| song.reconsider(&bank, loud * LAST[2].floor, LAST[2].share)).take_while(|n| *n > 0).sum::<usize>();
+            if crate::lab::num("SHOW", 0.) > 0. {
+                eprintln!("reconsidered {changed}");
+            }
+            song.settle(&bank, 2);
         }
     }
     for _ in 0..2 {
@@ -230,6 +252,9 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
     }
     if !progress(0.95) {
         return Heard::Stopped;
+    }
+    if crate::lab::num("SHOW", 0.) > 0. {
+        song.report(&bank, energy, "end");
     }
     let volumes = song.volumes(&bank, &sides);
     let own = std::iter::once(ORB_FILE.to_string()).chain(own.into_iter().map(|e| e.file)).collect();
@@ -285,6 +310,11 @@ fn begin(whole: &[f32], library: &Library, own: &[Effect], progress: &(dyn Fn(f3
     }
     song.tune(&mut bank, 3300, 20., 0.5);
     song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 2);
+    if !own.is_empty() {
+        // other sounds may be long: a little out of tune, their later parts look like strikes of their own
+        song.tune(&mut bank, 9000, 2., 0.25);
+        song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 2);
+    }
     song.drop_doubtful(&bank, 12.);
     song.settle(&bank, 2);
     song.choose_instruments(&bank, loud * 0.02);
@@ -318,18 +348,6 @@ fn excerpts(sound: &[f32], count: usize, seconds: usize) -> Vec<f32> {
     (0..count).flat_map(|i| &sound[i * (sound.len() - each) / (count - 1)..][..each]).copied().collect()
 }
 
-/// Half a sample later.
-fn later(sound: &[f32]) -> Vec<f32> {
-    const FILTER: [f32; 6] = [0.62521, -0.18097, 0.08007, -0.03367, 0.01035, -0.00099];
-    let at = |i: isize| if i < 0 { 0. } else { sound.get(i as usize).copied().unwrap_or(0.) };
-    (0..sound.len() as isize + 1).map(|i| FILTER.iter().zip(0..).map(|(f, j)| f * (at(i - 1 - j) + at(i + j))).sum()).collect()
-}
-
-fn detuned(pure: &[f32], cents: f32) -> [Vec<f32>; 2] {
-    let wave = faster(pure, 2f64.powf(cents as f64 / 1200.));
-    [sharpen(&wave), sharpen(&later(&wave))]
-}
-
 /// The energies of all beginnings of a sound: the energy from a to b is `[b] - [a]`.
 fn energies(sound: &[f32]) -> Vec<f64> {
     let mut sum = 0f64;
@@ -343,30 +361,45 @@ fn energies(sound: &[f32]) -> Vec<f64> {
 
 impl Bank {
     fn new(sounds: &[&[f32]]) -> Self {
-        let pure = Self::pure(sounds);
-        let count = pure.len();
-        Self { count, pure, cents: vec![-4.; count], waves: Default::default(), products: Vec::new() }
+        let count = sounds.len() * KEYS;
+        let mut bank = Self { count, files: sounds.iter().map(|s| s.to_vec()).collect(), lengths: vec![usize::MAX; count], cents: vec![-4.; count], waves: Default::default(), products: Vec::new() };
+        bank.lengths = together(count, |i| {
+            let wave = bank.played(i, 0., 0, usize::MAX);
+            let top = wave.iter().fold(0f32, |m, v| m.max(v.abs()));
+            wave.iter().rposition(|v| v.abs() >= top * 0.001).map_or(0, |last| last + 1)
+        });
+        bank
     }
 
-    /// Sounds on all their keys.
-    fn pure(sounds: &[&[f32]]) -> Vec<Vec<f32>> {
-        together(sounds.len() * KEYS, |i| {
-            let speed = 2f64.powf((i % KEYS) as f64 / 12. - 1.);
-            let mut wave = resample(&faster(sounds[i / KEYS], speed), crate::sounds::RATE, RATE);
-            let top = wave.iter().fold(0f32, |m, v| m.max(v.abs()));
-            while wave.last().is_some_and(|v| v.abs() < top * 0.001) {
-                wave.pop();
-            }
+    /// A sound of the bank so many hundredths of a semitone off, `half` a sample later or not, `most` samples of it. It is made as the
+    /// game makes it, from the file in one step: from a wave that is already in tune at [`RATE`] the highest tones would get lost, and
+    /// what the recording has more of them would look like other notes.
+    fn played(&self, i: usize, cents: f32, half: usize, most: usize) -> Vec<f32> {
+        const TWICE: usize = (sounds::RATE / RATE) as usize;
+        let speed = 2f64.powf((i % KEYS) as f64 / 12. - 1. + cents as f64 / 1200.);
+        let length = self.lengths[i].min(most);
+        let file = &self.files[i / KEYS];
+        let need = ((length.min(file.len() * 2) + 40) * TWICE) as f64 * speed;
+        let mut wave = vec![0.; half * TWICE / 2];
+        wave.extend(faster(&file[..file.len().min(need as usize)], speed));
+        let mut wave = resample(&wave, sounds::RATE, RATE);
+        wave.truncate(length);
+        if length == self.lengths[i] {
             let fade = wave.len().min(200);
             wave.iter_mut().rev().take(fade).enumerate().for_each(|(i, v)| *v *= i as f32 / fade as f32);
-            wave
-        })
+        }
+        wave
+    }
+
+    /// The same as recordings are compared, beginning on a sample and half a sample later.
+    fn waves(&self, i: usize, cents: f32, most: usize) -> [Vec<f32>; 2] {
+        [0, 1].map(|half| sharpen(&self.played(i, cents, half, most)))
     }
 
     /// Makes the waves anew, after a change of `cents`.
     fn refresh(&mut self) {
         let n = self.count;
-        let (even, odd) = together(n, |i| detuned(&self.pure[i], self.cents[i]).into()).into_iter().unzip();
+        let (even, odd) = together(n, |i| self.waves(i, self.cents[i], usize::MAX).into()).into_iter().unzip();
         self.waves = [even, odd];
         let rows = together(n, |i| (0..=i).map(|j| dot(&self.waves[0][i], &self.waves[0][j])).collect::<Vec<_>>());
         self.products = vec![0.; n * n];
@@ -396,7 +429,7 @@ impl Bank {
         // (how much of the sound there it is, where)
         let mut places: Vec<Vec<(f32, usize)>> = vec![Vec::new(); self.count];
         for cents in [-13., -8., -3., 2.] {
-            self.waves[0] = together(self.count, |i| sharpen(&faster(&self.pure[i], 2f64.powf(cents / 1200.))));
+            self.waves[0] = together(self.count, |i| sharpen(&self.played(i, cents, 0, SHORT)));
             for peak in peaks(sound, self, &|_, _| true, SHORT, loud * 0.001, 400) {
                 if peak.at + LONG + 8 < sound.len() && peak.at > 8 {
                     let share = peak.gain / (energy[peak.at + SHORT] - energy[peak.at]) as f32;
@@ -434,8 +467,8 @@ impl Bank {
                 now = (-reach..=reach)
                     .map(|c| {
                         let cents = now.0 + c as f32 * step;
-                        let waves = detuned(&self.pure[i], cents);
-                        let n = length.min(waves[0].len());
+                        let waves = self.waves(i, cents, length);
+                        let n = waves[0].len();
                         let power = dot(&waves[0][..n], &waves[0][..n]);
                         let fit = best.iter().map(|&at| {
                             let around = (energy[at + n] - energy[at]) as f32;
@@ -449,15 +482,17 @@ impl Bank {
             }
             (now.1 > 0.1 * best.len() as f32 && !best.is_empty()).then_some(now)
         });
-        // what never stands alone is off as much as the keys beside it
+        // what never stands alone is off as much as the keys beside it, by how keys usually are
+        let (middle, steps) = usual(&found.iter().map(|f| f.unwrap_or((0., 0.))).collect::<Vec<_>>());
+        let usual = |i: usize| middle + steps * ((i % KEYS) as f32 - 12.);
         for i in 0..self.count {
             let near = found.iter().enumerate().filter_map(|(j, f)| Some((j, (*f)?)));
-            let (sum, weight) = near.fold((-4. * 0.02, 0.02f32), |(sum, weight), (j, (cents, sure))| {
+            let (sum, weight) = near.fold((0., 0.02f32), |(sum, weight), (j, (cents, sure))| {
                 let far = (j % KEYS).abs_diff(i % KEYS) as f32;
                 let w = sure.min(2.) * (-far * far / 8.).exp() * if j / KEYS == i / KEYS { 1. } else { 0.15 };
-                (sum + w * cents, weight + w)
+                (sum + w * (cents - usual(j)), weight + w)
             });
-            let guess = sum / weight;
+            let guess = usual(i) + sum / weight;
             self.cents[i] = match found[i] {
                 Some((cents, sure)) if sure >= 0.6 || (cents - guess).abs() <= 6. => cents,
                 _ => guess,
@@ -485,10 +520,24 @@ impl Tuned {
     }
 }
 
+/// How much off keys usually are, as what is off on the middle key and how much more on each above it: in recordings from the game its
+/// steps are a little more than a semitone, in others, likely straight from Note Block Studio, they are exact.
+const USUAL: [(f32, f32); 2] = [(-7., 0.85), (0., 0.)];
+
+/// Which of [`USUAL`] is nearest to what was found of the bank's sounds, `(cents, how sure)`.
+fn usual(found: &[(f32, f32)]) -> (f32, f32) {
+    let off = |(at, slope): (f32, f32)| {
+        let tones = found.iter().enumerate().filter(|(i, _)| !NOISE.contains(&(i / KEYS)) && i / KEYS != KICK);
+        tones.map(|(i, f)| f.1 * (f.0 - at - slope * ((i % KEYS) as f32 - 12.)).abs().min(6.)).sum::<f32>()
+    };
+    if off(USUAL[1]) < off(USUAL[0]) { USUAL[1] } else { USUAL[0] }
+}
+
 /// Brings the tunings of the bank's sounds onto a curve that all instruments share. A key leaves it only if `exact`, and if all
 /// that is heard of it fits clearly better elsewhere.
 fn curved(tuned: &[Tuned], exact: bool) -> Vec<f32> {
     let found: Vec<(f32, f32)> = tuned.iter().map(|t| (t.cents, t.sure)).collect();
+    let (middle, steps) = usual(&found);
     // around every key the line that most of the sure ones are near to
     let curve: Vec<f32> = (0..KEYS)
         .map(|key| {
@@ -500,13 +549,23 @@ fn curved(tuned: &[Tuned], exact: bool) -> Vec<f32> {
                 .filter(|n| n.0.abs() <= 6.)
                 .map(|(far, cents, sure)| (far, cents, sure * (-far * far / 8.).exp()))
                 .collect();
-            let off = |at: f32, slope: f32| near.iter().map(|n| n.2 * (n.1 - at - slope * n.0).abs().min(4.)).sum::<f32>() + 0.02 * ((at + 5.).abs() + 5. * (slope - 0.5).abs());
-            let mut best = (f32::MAX, 0.);
+            let off = |at: f32, slope: f32| near.iter().map(|n| n.2 * (n.1 - at - slope * n.0).abs().min(4.)).sum::<f32>() + 0.02 * ((at - middle - steps * (key as f32 - 12.)).abs() + 5. * (slope - steps).abs());
+            let mut best = (f32::MAX, 0., 0.);
             for at in (-80..=40).map(|a| a as f32 / 4.) {
                 for slope in (-6..=8).map(|s| s as f32 / 4.) {
                     let off = off(at, slope);
                     if off < best.0 {
-                        best = (off, at);
+                        best = (off, at, slope);
+                    }
+                }
+            }
+            // a key that is heard for the first time later on has only this to be known by
+            let (_, middle, steps) = best;
+            for at in (-10..=10).map(|a| middle + a as f32 / 40.) {
+                for slope in (-5..=5).map(|s| steps + s as f32 / 20.) {
+                    let off = off(at, slope);
+                    if off < best.0 {
+                        best = (off, at, slope);
                     }
                 }
             }
@@ -690,6 +749,16 @@ impl Song {
         Self { left: sound, strikes: Vec::new(), playing: vec![vec![true; instruments]; parts.max(1)] }
     }
 
+    /// What is left as a recording: see [`sharpen`].
+    fn rest(&self) -> Audio {
+        let mut last = 0.;
+        let sound: Vec<f32> = self.left[FRONT..].iter().map(|v| {
+            last = v + EMPHASIS * last;
+            last
+        }).collect();
+        Audio { rate: RATE, left: sound.clone(), right: sound }
+    }
+
     /// Adds empty strikes where what is left still holds a sound.
     fn find(&mut self, bank: &Bank, floor: f32, round: &Round) {
         let energy = energies(&self.left);
@@ -760,9 +829,11 @@ impl Song {
         // a swinging song may have only the last of three
         let thrice = third.max(two_thirds) / half.max(quarter.min(three_quarters)).max(1e-9);
         if crate::lab::num("SHOW", 0.) > 0. {
-            eprintln!("between: twice {twice:.2} thrice {thrice:.2}");
+            eprintln!("between: twice {twice:.2} thrice {thrice:.2} of {without:.3}: {quarter:.3} {third:.3} {half:.3} {two_thirds:.3} {three_quarters:.3}");
         }
-        if twice > 1.3 { Some(2.) } else { (thrice > 1.3).then_some(3.) }
+        // where all is explained already, nothing is left that could tell
+        let least = 0.02 * without;
+        if twice > 1.3 && half > least { Some(2.) } else { (thrice > 1.3 && third.max(two_thirds) > least).then_some(3.) }
     }
 
     /// Gives every strike the notes that are played up to `seconds` from it, silent so far. A soft note that comes back on every tick
@@ -890,6 +961,24 @@ impl Song {
         self.strikes.sort_by_key(|s| s.at);
     }
 
+    /// For trying things out: how each sound that plays is tuned, beside how examples/song.rs makes it. Goes before release.
+    fn report(&self, bank: &Bank, energy: f32, when: &str) {
+        eprintln!("REPORT {when}: left {:.4}, {} strikes", dot(&self.left, &self.left) / energy, self.strikes.len());
+        if crate::lab::num("SHOW", 0.) > 2. {
+            for s in &self.strikes {
+                let part = &self.left[s.at / 2..(s.at / 2 + 2205).min(self.left.len())];
+                let notes = s.notes.iter().map(|n| format!("{}/{}:{:.2}", n.0 / KEYS, n.0 % KEYS + 33, n.1)).collect::<Vec<_>>().join(" ");
+                eprintln!("  at {:.4} left {:.2} {notes}", s.at as f64 / 2. / RATE as f64 - FRONT as f64 / RATE as f64 - 0.4, dot(part, part));
+            }
+        }
+        for i in (0..bank.count).filter(|_| crate::lab::num("SHOW", 0.) > 1.) {
+            let all: Vec<f32> = self.strikes.iter().flat_map(|s| &s.notes).filter(|n| n.0 == i).map(|n| n.1).collect();
+            if !all.is_empty() {
+                eprintln!("  sound {} key {} x{} cents {:.2} (made with {:.2}) long {:.2} s power {:.3} volume {:.2}", i / KEYS, i % KEYS + 33, all.len(), bank.cents[i], -6. + 0.8 * ((i % KEYS) as f32 - 12.), bank.lengths[i] as f32 / RATE as f32, bank.power(i), all.iter().sum::<f32>() / all.len() as f32);
+            }
+        }
+    }
+
     /// Takes away the notes that hold less energy than `floor`, or than a `share` of the loudest of their strike.
     fn drop_faint(&mut self, bank: &Bank, floor: f32, share: f32) {
         for i in 0..self.strikes.len() {
@@ -906,7 +995,8 @@ impl Song {
     fn sweep(&mut self, bank: &Bank, slide: usize, anew: Option<(f32, f32)>) {
         // pieces that are no neighbours don't touch each other's sound, so half of them can be worked on at a time
         const PIECE: usize = 8 * RATE as usize;
-        const TAIL: usize = 3 * RATE as usize;
+        // the game's longest sounds take that long on the lowest keys
+        const TAIL: usize = PIECE - 64;
         let count = self.left.len().div_ceil(PIECE);
         for odd in 0..2 {
             let pieces: Vec<usize> = (odd..count).step_by(2).collect();
@@ -990,6 +1080,69 @@ impl Song {
         put(left, start, bank, strike, -1.);
     }
 
+    /// Chooses the notes of strikes anew that leave much of what is there: with each sound beginning where it fits best, as noise fits
+    /// nowhere else, and without each of the notes they have, which may keep the right ones away. Tells how many were changed.
+    fn reconsider(&mut self, bank: &Bank, floor: f32, share: f32) -> usize {
+        const LENGTH: usize = 2205;
+        /// No more strikes than these, and how far they may move, in samples.
+        const COUNT: usize = 40;
+        const FAR: usize = 170;
+        let rest = |song: &Self, s: &Strike| {
+            let part = &song.left[(s.at / 2).min(song.left.len())..(s.at / 2 + LENGTH).min(song.left.len())];
+            dot(part, part)
+        };
+        let mut worst: Vec<(f32, usize)> = self.strikes.iter().map(|s| (rest(self, s), s.at)).filter(|w| w.0 > 10. * floor).collect();
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+        worst.truncate(COUNT);
+        let mut changed = 0;
+        for (_, at) in worst {
+            let Some(i) = self.strikes.iter().position(|s| s.at == at) else { continue };
+            // the one before it may have been changed since
+            let rest = rest(self, &self.strikes[i]);
+            let strike = self.strikes[i].clone();
+            put(&mut self.left, 0, bank, &strike, 1.);
+            let first = (at / 2).saturating_sub(FAR);
+            let whole = dot(&self.left[at / 2..(at / 2 + LENGTH).min(self.left.len())], &self.left[at / 2..]);
+            let mut best = None;
+            if rest > 0.05 * whole {
+                let part = ((at as f64 / 2. / RATE as f64 / PART) as usize).min(self.playing.len() - 1);
+                let least = floor.max(share * whole);
+                let around = &self.left[first..(first + 2 * FAR + 4000).min(self.left.len())];
+                let mut places = peaks(around, bank, &|_, instrument| self.playing[part][instrument], 2000, least, 3);
+                places.retain(|p| p.at <= 2 * FAR);
+                places.sort_by(|a, b| b.gain.total_cmp(&a.gain));
+                let from = i.checked_sub(1).map_or(0, |i| self.strikes[i].at + 8);
+                let to = self.strikes.get(i + 1).map_or(usize::MAX, |s| s.at - 8);
+                let mut tries: Vec<(usize, Option<usize>)> = (0..=strike.notes.len()).map(|n| (at, strike.notes.get(n).map(|n| n.0))).collect();
+                // and half a sample to both sides of the places
+                let new = places.iter().take(12).flat_map(|p| [0, 1, 2].map(|half| (2 * (first + p.at) + half).saturating_sub(1)));
+                tries.extend(new.filter(|at| (from..=to).contains(at)).map(|at| (at, None)));
+                let loud: f32 = strike.notes.iter().filter(|n| is_effect(n.0)).map(|n| n.1 * n.1 * bank.power(n.0)).sum();
+                let worth = |at: usize, notes: &[(usize, f32)]| {
+                    let (from, waves) = bank.at(at);
+                    let products: Vec<f32> = notes.iter().map(|n| dot(&self.left[from..], &waves[n.0])).collect();
+                    fit(&mut notes.to_vec(), &products, bank, 20) - least * notes.len() as f32
+                };
+                let now = worth(at, &strike.notes);
+                let found = together(tries.len(), |t| {
+                    let (at, without) = tries[t];
+                    let (from, waves) = bank.at(at);
+                    // what explains nothing isn't chosen
+                    let products = waves.iter().enumerate().map(|(n, wave)| if Some(n) == without { f32::MIN } else { dot(&self.left[from..], wave) }).collect();
+                    let notes = choose(products, bank, &self.playing[part], least, INEXACT * loud);
+                    (worth(at, &notes), Strike { at, notes })
+                });
+                best = found.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).filter(|b| b.0 > now + 0.25 * rest && !b.1.notes.is_empty());
+            }
+            changed += usize::from(best.is_some());
+            let strike = best.map_or(strike, |b| b.1);
+            put(&mut self.left, 0, bank, &strike, -1.);
+            self.strikes[i] = strike;
+        }
+        self.strikes.sort_by_key(|s| s.at);
+        changed
+    }
+
     /// Finds how much off every sound in use is, by `length` samples of its loudest notes. A key is as much off on all instruments,
     /// and neither are its neighbours far from it: what strays from their curve was misheard.
     fn tune(&mut self, bank: &mut Bank, length: usize, reach: f32, step: f32) {
@@ -1017,8 +1170,8 @@ impl Song {
                 .collect();
             let old = bank.cents[i];
             let fit = |cents: f32| {
-                let waves = detuned(&bank.pure[i], cents);
-                let power = dot(&waves[0][..n.min(waves[0].len())], &waves[0]);
+                let waves = bank.waves(i, cents, n);
+                let power = dot(&waves[0], &waves[0]);
                 let best = |half: usize, alone: &[f32]| (half..=half + 2 * slide).map(|h| dot(&alone[h / 2..][..n], &waves[h % 2])).fold(0f32, f32::max);
                 places.iter().map(|(half, alone)| best(*half, alone).powi(2)).sum::<f32>() / power * (1. - (cents - old).abs() * 0.0003)
             };
@@ -1028,11 +1181,22 @@ impl Song {
             let tries: Vec<f32> = (0..=(2. * reach / step) as usize).map(|k| old - reach + k as f32 * step).filter(|c| (-26. ..=14.).contains(c)).collect();
             let all: Vec<f32> = tries.iter().map(|&c| fit(c)).collect();
             let best = (0..all.len()).max_by(|&a, &b| all[a].total_cmp(&all[b])).unwrap();
+            // a long sound goes out of step even by a twentieth of that
+            let (mut cents, mut most, mut far) = (tries[best], all[best], step / 2.);
+            while far > 0.01 {
+                for near in [cents - far, cents + far] {
+                    let fit = fit(near);
+                    if fit > most {
+                        (cents, most) = (near, fit);
+                    }
+                }
+                far /= 2.;
+            }
             // sure if it fits well there and worse a little beside
             let own: f32 = places.iter().map(|(_, alone)| dot(&alone[..n], alone)).sum();
             let count = places.len() as f32;
             let fits = tries.iter().zip(&all).map(|(&c, fit)| (c, fit / own.max(1e-12) * count)).collect();
-            Tuned { cents: tries[best], sure: (all[best] / own.max(1e-12)).powi(2) * count, fits }
+            Tuned { cents, sure: (all[best] / own.max(1e-12)).powi(2) * count, fits }
         });
         // by short pieces, what sounds along with a note bends its tuning
         let cents = curved(&cents, length > 5000);
@@ -1228,4 +1392,32 @@ fn written(song: &Song, volumes: &[Vec<[f32; 2]>], pace: Option<&Paces>, own: Ve
     blocks.iter_mut().for_each(|b| b.volume = (b.volume / full).min(1.));
     blocks.retain(|b| b.volume >= least);
     Tune { blocks, grid: Grid { rate, start: start - FRONT as f64 / RATE as f64, steady: pace.is_some() }, own }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wave_out_of_tune_keeps_its_high_tones() {
+        let mut z = 1u64;
+        let noise: Vec<f32> = (0..30000).map(|i| {
+            z = z.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((z >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * (-i as f32 / 8000.).exp()
+        }).collect();
+        let bank = Bank::new(&[&noise]);
+        for (key, cents) in [(3, -14.3), (12, -7.1), (20, 3.3)] {
+            let recorded = sharpen(&resample(&faster(&noise, 2f64.powf(key as f64 / 12. - 1. + cents as f64 / 1200.)), sounds::RATE, RATE));
+            let [wave, _] = bank.waves(key, cents, usize::MAX);
+            let alike = dot(&recorded, &wave).powi(2) / dot(&recorded, &recorded) / dot(&wave, &wave);
+            assert!(alike > 0.999, "key {key}: only {alike} of it");
+        }
+    }
+
+    #[test]
+    fn keys_are_off_as_in_the_game_or_not_at_all() {
+        let tuned = |at: f32, slope: f32| (0..KEYS).map(|k| if k % 6 == 0 { (at + slope * (k as f32 - 12.), 1.) } else { (0., 0.) }).collect::<Vec<_>>();
+        assert_eq!(usual(&tuned(-6., 0.8)), USUAL[0]);
+        assert_eq!(usual(&tuned(0.2, 0.)), USUAL[1]);
+    }
 }
