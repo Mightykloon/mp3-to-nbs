@@ -122,6 +122,40 @@ Nothing is ever overwritten: a second try becomes `song (2).nbs`.
           [ cancel ]                                      > ^ <
 ```
 
+## [ which game sounds are in it ]
+
+`game-sounds.exe` is a second, small program without a window. It lists which of Minecraft's sounds a recording holds, any of the
+almost 5,000 but its music, and when: in the sound of a video for example, also while note blocks play. It takes MP3 and WAV, mono or
+stereo, at any sample rate. Minecraft has to be installed.
+
+```
+game-sounds recording.wav                      a table
+game-sounds recording.wav --json               one object for each sound, in a list
+game-sounds recording.wav --out list.txt       into a file
+game-sounds recording.wav --from 60 --to 90    only a part of it, in seconds
+game-sounds recording.wav --sure 80            only what is at least 80% sure; 50 if not given, 0 shows all
+game-sounds recording.wav --notes no           without note blocks
+
+   second   pitch  volume    pan  sure  sound
+    2.387   1.934   0.235  -0.18   99%  mob/wither/idle1  (entity.wither.ambient)
+    5.240   1.217   0.215  -0.24   99%  random/eat1  (entity.generic.eat)
+```
+
+- **pitch**: 1 is as the file is, 2 an octave higher. **volume**: 1 is as loud as the file is, so it depends on how loud the video is.
+- **sound**: the file, and in brackets the events that play it. `a = b` are files that hold exactly the same sound, `a, or b` such that
+  can't be told apart there.
+- Sounds that the installed version doesn't have, such as those of a server's resource pack, can't be found.
+
+Measured on made-up recordings with known sounds (half of them any of the game's, at pitches of 0.5 to 2, one and a half a second, some
+nearly silent, and noise as a video's compression adds it):
+
+| | of the sounds there, found | of those found, wrong |
+|---|---|---|
+| nothing else to be heard | 74% (100 of 135) | 2% |
+| with a loud recording of note block music behind | 57% (51 of 90) | 6% |
+
+What it misses is mostly quiet or right under something louder. With voices, or on the sound of a real video, it isn't measured yet.
+
 ## [ what to expect ]
 
 ```

@@ -1,0 +1,17 @@
+// score-sounds.js <recording.tsv> ... (SURE=0.8 counts only what is that sure, 0.5 if not given): compares what examples/sounds.rs found (.got) with the truth (.tsv) that examples/mix.rs wrote.
+// BACK=1: notes that aren't in the truth are the music's behind it.
+// A hit begins within 40 ms, is the same file or another take of it (hurt1, hurt2), and its pitch is right to 30 hundredths.
+const fs=require('fs');const load=f=>fs.readFileSync(f,'utf8').trim().split('\n').filter(Boolean).map(l=>{const v=l.split('\t');return{at:+v[0],file:[v[1],v[7]].filter(Boolean).join('|').split('|').map(f=>f.replace(/^minecraft\/|\.ogg$/g,'')).join('|'),pitch:+v[2],volume:+v[3],proof:+v[4],share:+v[5],sure:+v[6]}});
+const kinds=f=>f.split('|').map(f=>f.replace(/_?\d+(_\d+)?$/,''));const same=(t,g)=>g.split('|').includes(t);const show=process.env.SHOW;let all=[],bad=[],takes=0,notes=0;const exact=[];
+for(const f of process.argv.slice(2)){const truth=load(f),got=load(f.replace(/\.tsv$/,'.got')).filter(g=>g.sure>=(process.env.SURE??0.5)).sort((a,b)=>b.proof-a.proof);const used=new Set();
+for(const g of got){const fits=truth.filter(t=>!used.has(t)&&Math.abs(t.at-g.at)<0.04&&kinds(g.file).includes(kinds(t.file)[0])&&Math.abs(Math.log2(t.pitch/g.pitch))<0.025).sort((a,b)=>same(b.file,g.file)-same(a.file,g.file));if(fits.length){used.add(fits[0]);g.hit=fits[0];if(!same(fits[0].file,g.file))takes++}else if(!process.env.BACK||!/^note\/|random\/orb/.test(g.file))bad.push(g);else notes++}
+all.push(...truth.map(t=>({...t,found:used.has(t),got:got.find(g=>g.hit===t),from:f})));if(show){for(const t of truth)if(!used.has(t))console.log('missed',t.at,t.file,t.pitch,t.volume);for(const g of got)console.log(g.hit?'hit   ':'WRONG ',g.at,g.file,g.pitch,g.volume,g.proof,g.share,g.hit?'':'near: '+truth.filter(t=>Math.abs(t.at-g.at)<0.06).map(t=>t.file+'@'+t.pitch+'v'+t.volume).join(' '))}}
+const p=(a,b)=>(100*a/Math.max(b,1)).toFixed(1)+'%';const hit=all.filter(t=>t.found);
+console.log(`${hit.length} of ${all.length} found: ${p(hit.length,all.length)}; ${bad.length} wrong finds: ${p(bad.length,bad.length+hit.length)} of what was found; ${takes} hits are another take of the same sound${notes?`; ${notes} notes of the music`:''}`);
+const by=(name,of,cuts)=>console.log(' found by '+name+':',cuts.slice(0,-1).map((c,i)=>{const w=all.filter(t=>of(t)>=c&&of(t)<cuts[i+1]);return`${c}+: ${w.filter(t=>t.found).length}/${w.length}`}).join('  '));
+by('volume',t=>t.volume,[0,.05,.1,.2,.4,2]);
+const of=(l,k,cuts)=>cuts.slice(0,-1).map((c,i)=>`${c}+: ${l.filter(g=>g[k]>=c&&g[k]<cuts[i+1]).length}`).join('  ');
+const good=hit.map(t=>t.got);console.log(' proof: hits',of(good,'proof',[0,60,80,100,150,200,400,1000,1e9]),'| wrong',of(bad,'proof',[0,60,80,100,150,200,400,1000,1e9]));
+{const w=bad.map(g=>g.proof).sort((a,b)=>b-a),h=good.map(g=>g.proof).sort((a,b)=>b-a);console.log(' to keep this share of the hits, so many wrong ones stay:',[.5,.7,.8,.9,.95,.98,1].map(q=>{const c=h[Math.min(h.length-1,Math.ceil(q*h.length)-1)];return`${q}: ${w.filter(v=>v>=c).length} (proof ${c})`}).join('  '))}
+console.log(' share: hits',of(good,'share',[0,.05,.1,.2,.4,.7,1.1]),'| wrong',of(bad,'share',[0,.05,.1,.2,.4,.7,1.1]));
+const off=hit.map(t=>Math.abs(1200*Math.log2(t.pitch/t.got.pitch))).sort((a,b)=>a-b),vo=hit.map(t=>Math.abs(t.got.volume/t.volume-1)).sort((a,b)=>a-b);console.log(` in the middle ${off[off.length>>1]?.toFixed(1)} hundredths of a semitone and ${(100*vo[vo.length>>1])?.toFixed(0)}% of the volume off`);
