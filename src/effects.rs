@@ -69,12 +69,16 @@ pub fn find(audio: &Audio, library: &Library, progress: &(dyn Fn(f32) -> bool + 
             }
         }
     }
-    if notes < 3 * pieces.len() {
-        return Found::NoNotes;
+    if crate::lab::num("SHOW", 0.) > 0. {
+        eprintln!("heard {notes} notes in {} pieces", pieces.len());
     }
     heard.retain(|h| h.1 >= 2);
     heard.sort_by(|a, b| b.2.total_cmp(&a.2));
     heard.truncate(8);
+    // loud other sounds may hide the notes: those show without them
+    if notes < pieces.len() && heard.iter().map(|h| h.1).sum::<usize>() < 4 * pieces.len() {
+        return Found::NoNotes;
+    }
     if crate::lab::num("SHOW", 0.) > 0. {
         heard.iter().for_each(|h| eprintln!("effect {:?} {} times, proof {:.0}", ears.files(h.0), h.1, h.2));
     }

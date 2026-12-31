@@ -147,6 +147,13 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
             effects::Found::Effects(found) if !found.is_empty() || !sure => {
                 own = found;
                 let Some(again) = begin(&whole, library, &own, &|p| progress(0.5 + 0.1 * p)) else { return Heard::Stopped };
+                if crate::lab::num("SHOW", 0.) > 0. {
+                    eprintln!("again: pace {:?} explained {:.3} good {} left {:.3}", again.pace.as_ref().map(|p| p.sure()), again.song.explained(&whole), again.good, dot(&again.song.left, &again.song.left) / energy);
+                }
+                // sounds of the game that keep no time are no song
+                if !sure && !again.pace.as_ref().is_some_and(|p| p.sure() >= 0.5) {
+                    return Heard::Other;
+                }
                 begun = again;
             }
             _ => (),
@@ -936,25 +943,46 @@ impl Song {
             let (from, waves) = bank.at(at);
             notes.iter().map(|n| dot(&left[(from - start).min(left.len())..], &waves[n.0])).collect::<Vec<f32>>()
         };
+        // a high tone fits nearly as well some whole waves earlier or later, but then the notes beside it don't
+        let high = slide >= 12 && anew.is_some() && strike.notes.iter().any(|n| n.0 / KEYS >= ORB);
+        let slide = if high { 32 } else { slide };
+        // the places it may be at, best first
+        let mut places = vec![(strike.at, 0.)];
         if slide > 0 && !strike.notes.is_empty() {
-            let places = strike.at.saturating_sub(slide).max(before).max(2 * start)..=(strike.at + slide).min(after.saturating_sub(8));
-            let best = places.map(|at| (at, fit(&mut strike.notes.clone(), &products(at, &strike.notes), bank, 6))).max_by(|a, b| a.1.total_cmp(&b.1));
-            strike.at = best.map_or(strike.at, |b| b.0);
+            let all = strike.at.saturating_sub(slide).max(before).max(2 * start)..=(strike.at + slide).min(after.saturating_sub(8));
+            let fits: Vec<(usize, f32)> = all.map(|at| (at, fit(&mut strike.notes.clone(), &products(at, &strike.notes), bank, 6))).collect();
+            let at = |i: usize| fits.get(i).map_or(f32::MIN, |f| f.1);
+            let mut tops: Vec<(usize, f32)> = (0..fits.len()).filter(|&i| at(i) >= at(i + 1) && (i == 0 || at(i) >= at(i - 1))).map(|i| fits[i]).collect();
+            tops.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if !tops.is_empty() {
+                places = tops;
+            }
         }
-        let (from, waves) = bank.at(strike.at);
-        let here = &left[(from - start).min(left.len())..];
-        if here.len() < 200 {
+        strike.at = places[0].0;
+        let room = |at: usize| left.len().saturating_sub(bank.at(at).0 - start);
+        if room(strike.at) < 200 {
             strike.notes.clear();
             return;
         }
         if let Some((floor, share)) = anew {
-            // a loud sound of another kind doesn't make the notes beside it less clear
-            let mut around = here[..here.len().min(RATE as usize / 10)].to_vec();
-            strike.notes.iter().filter(|n| is_effect(n.0)).for_each(|n| add(&mut around, &waves[n.0], -n.1));
-            let loud: f32 = strike.notes.iter().filter(|n| is_effect(n.0)).map(|n| n.1 * n.1 * bank.power(n.0)).sum();
-            let part = ((from as f64 / RATE as f64 / PART) as usize).min(self.playing.len() - 1);
-            let all = waves.iter().map(|w| dot(here, w)).collect();
-            strike.notes = choose(all, bank, &self.playing[part], floor.max(share * dot(&around, &around)), INEXACT * loud);
+            let least = if high { 0.7 * places[0].1 } else { f32::MAX };
+            let tries = places.iter().enumerate().filter(|(i, p)| *i == 0 || *i < 7 && p.1 > least && room(p.0) >= 200);
+            let found = tries.map(|(_, &(at, _))| {
+                let (from, waves) = bank.at(at);
+                let here = &left[from - start..];
+                // a loud sound of another kind doesn't make the notes beside it less clear
+                let mut around = here[..here.len().min(RATE as usize / 10)].to_vec();
+                strike.notes.iter().filter(|n| is_effect(n.0)).for_each(|n| add(&mut around, &waves[n.0], -n.1));
+                let loud: f32 = strike.notes.iter().filter(|n| is_effect(n.0)).map(|n| n.1 * n.1 * bank.power(n.0)).sum();
+                let part = ((from as f64 / RATE as f64 / PART) as usize).min(self.playing.len() - 1);
+                let all: Vec<f32> = waves.iter().map(|w| dot(here, w)).collect();
+                let mut notes = choose(all.clone(), bank, &self.playing[part], floor.max(share * dot(&around, &around)), INEXACT * loud);
+                let own: Vec<f32> = notes.iter().map(|n| all[n.0]).collect();
+                let explained = fit(&mut notes, &own, bank, 1);
+                (at, notes, explained)
+            });
+            let best = found.max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+            (strike.at, strike.notes) = (best.0, best.1);
         } else {
             let products = products(strike.at, &strike.notes);
             fit(&mut strike.notes, &products, bank, 20);
