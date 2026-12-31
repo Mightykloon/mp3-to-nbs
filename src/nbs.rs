@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
     pub tick: u32,
-    /// Its place in [`INSTRUMENTS`], which is its number in the format.
+    /// Its place in [`INSTRUMENTS`], which is its number in the format, or from their count on that of a sound of the song's own.
     pub instrument: u8,
     /// 45 is a note block's middle.
     pub key: u8,
@@ -32,7 +32,7 @@ const REACH: i32 = 12;
 
 /// The drums and the others, for counting.
 pub fn is_drum(instrument: u8) -> bool {
-    INSTRUMENTS[instrument as usize].middle.is_none()
+    INSTRUMENTS.get(instrument as usize).is_some_and(|i| i.middle.is_none())
 }
 
 /// The instrument that plays a pitch, and the key: always one that a note block has.
@@ -67,14 +67,19 @@ pub fn arrange(music: &Music, grid: &Grid) -> Vec<Block> {
     notes.chain(hits).map(|(at, (instrument, key), volume, pan)| Block { tick: grid.tick(at), instrument: instrument as u8, key, volume, pan }).collect()
 }
 
-/// The bytes of an .nbs file, and how many notes and how many drum hits are in it.
-pub fn write(blocks: &[Block], rate: f64, title: &str) -> (Vec<u8>, usize, usize) {
+/// The bytes of an .nbs file, and how many notes and how many drum hits are in it. `own` are the files of the song's own sounds.
+pub fn write(blocks: &[Block], rate: f64, title: &str, own: &[String]) -> (Vec<u8>, usize, usize) {
+    // only those that are heard get into the file, numbered anew
+    let heard: Vec<usize> = (0..own.len()).filter(|i| blocks.iter().any(|b| b.instrument as usize == INSTRUMENTS.len() + i)).collect();
     // the instruments in the order of their layers: melodies on top, basses and drums at the bottom
     const ORDER: [u8; INSTRUMENTS.len()] = [0, 15, 13, 14, 10, 6, 11, 7, 8, 9, 5, 1, 12, 2, 3, 4];
     // by tick and instrument; what falls onto the same block twice sounds once, at the louder volume
-    let mut ticks: BTreeMap<u32, [Vec<Block>; ORDER.len()]> = BTreeMap::new();
+    let order: Vec<u8> = ORDER.into_iter().chain((0..heard.len()).map(|i| (INSTRUMENTS.len() + i) as u8)).collect();
+    let mut ticks: BTreeMap<u32, Vec<Vec<Block>>> = BTreeMap::new();
     for b in blocks {
-        let same = &mut ticks.entry(b.tick.min(u16::MAX as u32 - 1)).or_default()[b.instrument as usize];
+        let number = (b.instrument as usize).checked_sub(INSTRUMENTS.len()).map_or(Some(b.instrument as usize), |i| Some(INSTRUMENTS.len() + heard.iter().position(|h| *h == i)?));
+        let Some(number) = number else { continue };
+        let same = &mut ticks.entry(b.tick.min(u16::MAX as u32 - 1)).or_insert_with(|| vec![Vec::new(); order.len()])[number];
         match same.iter_mut().find(|s| s.key == b.key) {
             Some(s) => s.volume = s.volume.max(b.volume),
             None => same.push(*b),
@@ -82,7 +87,7 @@ pub fn write(blocks: &[Block], rate: f64, title: &str) -> (Vec<u8>, usize, usize
     }
 
     // every instrument has as many layers as it ever plays notes at once
-    let wide = ORDER.map(|i| ticks.values().map(|t| t[i as usize].len()).max().unwrap_or(0));
+    let wide: Vec<usize> = order.iter().map(|&i| ticks.values().map(|t| t[i as usize].len()).max().unwrap_or(0)).collect();
     let layers: usize = wide.iter().sum();
     let mut out = Out(Vec::new());
     out.short(0);
@@ -110,7 +115,7 @@ pub fn write(blocks: &[Block], rate: f64, title: &str) -> (Vec<u8>, usize, usize
         last = tick as i64;
         let mut above = -1i64;
         let mut first = 0;
-        for (instrument, wide) in ORDER.into_iter().zip(wide) {
+        for (&instrument, &wide) in order.iter().zip(&wide) {
             for (i, b) in by[instrument as usize].iter().enumerate() {
                 let layer = (first + i) as i64;
                 out.short((layer - above) as u16);
@@ -126,16 +131,24 @@ pub fn write(blocks: &[Block], rate: f64, title: &str) -> (Vec<u8>, usize, usize
         out.short(0);
     }
     out.short(0);
-    for (instrument, wide) in ORDER.into_iter().zip(wide) {
-        let name = INSTRUMENTS[instrument as usize].name;
+    // "minecraft/random/orb.ogg" is "orb"
+    let short = |file: &str| file.rsplit('/').next().unwrap_or(file).trim_end_matches(".ogg").replace('_', " ");
+    let names: Vec<String> = INSTRUMENTS.iter().map(|i| i.name.to_string()).chain(heard.iter().map(|&i| short(&own[i]))).collect();
+    for (&instrument, &wide) in order.iter().zip(&wide) {
+        let name = names[instrument as usize].as_str();
         for i in 0..wide {
             out.text(&if wide > 1 { format!("{name} {}", i + 1) } else { name.into() });
             // not locked, full volume, in the middle
             out.0.extend([0, 100, 100]);
         }
     }
-    // no instruments of its own
-    out.0.push(0);
+    // the song's own sounds: name, file, its key and that the piano shows it
+    out.0.push(heard.len() as u8);
+    for &i in &heard {
+        out.text(&short(&own[i]));
+        out.text(&own[i]);
+        out.0.extend([MIDDLE as u8, 1]);
+    }
     (out.0, notes, drums)
 }
 
@@ -178,7 +191,7 @@ mod tests {
         // two notes that fall onto the same block become one
         let music = Music { notes: vec![note(0., 66, 1.), note(0.01, 66, 0.5), note(0., 78, 0.5), note(0.3, 40, 1.)], hits: vec![Hit { at: 0.3, drum: Drum::Snare, volume: 1., pan: 0. }], seconds: 1. };
         let blocks = arrange(&music, &Grid { rate: 10., start: 0., steady: true });
-        let (bytes, notes, drums) = write(&blocks, 10., "A\u{e9}");
+        let (bytes, notes, drums) = write(&blocks, 10., "A\u{e9}", &[]);
         assert_eq!((notes, drums), (3, 1));
         let head = [0, 0, 5, 16, 3, 0, 4, 0, 2, 0, 0, 0, b'A', b'?'];
         assert_eq!(bytes[..head.len()], head);

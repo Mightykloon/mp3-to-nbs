@@ -51,11 +51,11 @@ pub struct Done {
 
 /// Turns a recording into an .nbs file beside it (and a .mid, if wanted). None if `progress` stopped it. Nothing is overwritten.
 pub fn convert(from: &Path, options: &Options, progress: &(dyn Fn(f32) -> bool + Sync)) -> Result<Option<Done>, String> {
-    convert_with(from, options, sounds::load().as_deref(), progress)
+    convert_with(from, options, sounds::load().as_ref(), progress)
 }
 
 /// The same, with other sounds of note blocks than Minecraft's or none.
-pub fn convert_with(from: &Path, options: &Options, sounds: Option<&[Vec<f32>]>, progress: &(dyn Fn(f32) -> bool + Sync)) -> Result<Option<Done>, String> {
+pub fn convert_with(from: &Path, options: &Options, sounds: Option<&sounds::Library>, progress: &(dyn Fn(f32) -> bool + Sync)) -> Result<Option<Done>, String> {
     progress(0.);
     let sound = audio::read(from)?;
     let seconds = sound.left.len() as f64 / sound.rate as f64;
@@ -73,11 +73,11 @@ pub fn convert_with(from: &Path, options: &Options, sounds: Option<&[Vec<f32>]>,
             progress(p)
         })
     });
-    let (mut found, mut music, grid, way) = match heard {
+    let (mut found, mut music, grid, way, own) = match heard {
         Some(Heard::Stopped) => return Ok(None),
         Some(Heard::Tune(tune)) => {
             let music = tune.music();
-            (tune.blocks, music, tune.grid, Way::Blocks)
+            (tune.blocks, music, tune.grid, Way::Blocks, tune.own)
         }
         other => {
             let tried = *tried.lock().unwrap();
@@ -86,7 +86,7 @@ pub fn convert_with(from: &Path, options: &Options, sounds: Option<&[Vec<f32>]>,
             let Some(mut music) = transcribe::transcribe(&sound, &settings, &|p| progress(tried + (0.96 - tried) * p)) else { return Ok(None) };
             let grid = Grid::find(&music);
             level(&mut music);
-            (nbs::arrange(&music, &grid), music, grid, if other.is_some() { Way::Listening } else { Way::NoSounds })
+            (nbs::arrange(&music, &grid), music, grid, if other.is_some() { Way::Listening } else { Way::NoSounds }, Vec::new())
         }
     };
     if !options.drums {
@@ -100,7 +100,7 @@ pub fn convert_with(from: &Path, options: &Options, sounds: Option<&[Vec<f32>]>,
         return Ok(None);
     }
     let title = from.file_stem().map_or("song".into(), |s| s.to_string_lossy().replace('_', " "));
-    let (song, notes, drums) = nbs::write(&found, grid.rate, &title);
+    let (song, notes, drums) = nbs::write(&found, grid.rate, &title, &own);
     let mut files = vec![save(from, "nbs", &song)?];
     if options.midi {
         files.push(save(from, "mid", &midi::write(&music, &grid, &title))?);

@@ -1,0 +1,7 @@
+// where.js <truth> <got> <from s> <ticks>: side by side per truth tick, using score's alignment
+process.env.Q='1';const src=require('fs').readFileSync(__dirname+'/score.js','utf8');const [,,tf,gf,from,len,mode]=process.argv;
+const f=new Function('require','process','console',src+';return{T,G,off,got,used,missed,wrong}');const r=f(require,{argv:[0,0,tf,gf],env:{Q:'1'}},console);
+if(mode==='pos'){// misses over time and by gap to the previous same note
+ const w={};for(const n of r.T){const k=Math.floor(n.at/8)*8;(w[k]=w[k]||[0,0])[0]++;if(!r.got.has(n))w[k][1]++}console.log('missed per 8 s:',Object.entries(w).map(([k,v])=>k+':'+v[1]+'/'+v[0]).join(' '));
+ const g={};const last=new Map();for(const n of r.T){const k=n.i+n.k;const p=last.get(k);last.set(k,n);const d=p&&n.at-p.at<0.45?(n.at-p.at).toFixed(2)+(p.v>n.v*1.4?' after louder':p.v<n.v/1.4?' after quieter':' same'):'fresh';(g[d]=g[d]||[0,0])[0]++;if(!r.got.has(n))g[d][1]++}console.log('missed by gap to the same note before:',Object.entries(g).filter(e=>e[1][0]>30).sort().map(([k,v])=>k+': '+v[1]+'/'+v[0]).join(' | '));process.exit()}
+const s=n=>({Harp:'H',Bass:'B',Pling:'P',Bit:'T',Flute:'F',Bell:'E'}[n.i]||n.i)+n.k+'v'+n.v;const ts=[...new Set(r.T.filter(n=>n.at>=+from).map(n=>n.at))].slice(0,+len);for(const t of ts){const o=r.off(t);console.log(t.toFixed(2),'OK',r.T.filter(n=>n.at===t&&r.got.has(n)).map(s).join(' '),' MISS',r.T.filter(n=>n.at===t&&!r.got.has(n)).map(s).join(' '),' WRONG',r.wrong.filter(a=>Math.abs(a.at-o-t)<0.045).map(s).join(' '))}

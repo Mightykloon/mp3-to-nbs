@@ -38,14 +38,39 @@ pub const INSTRUMENTS: [Instrument; 16] = [
     instrument("Pling", "note/pling", Some(66)),
 ];
 
+/// All that is known of an installed Minecraft's sounds.
+#[derive(Clone, Default)]
+pub struct Library {
+    /// Those of [`INSTRUMENTS`] and then the [`ORB`]'s.
+    pub notes: Vec<Vec<f32>>,
+    /// All sounds: their names in Note Block Studio and where they lie.
+    files: Vec<(String, PathBuf)>,
+}
+
+impl Library {
+    /// One with only the sounds of note blocks.
+    pub fn of(notes: Vec<Vec<f32>>) -> Self {
+        Self { notes, files: Vec::new() }
+    }
+
+    /// The sounds that are neither note blocks' nor music, nor so long that nobody would play them as notes.
+    pub fn others(&self) -> Vec<(String, PathBuf)> {
+        let not = ["note/", "music/", "records/", "ambient/"].map(|d| format!("minecraft/{d}"));
+        let mut seen = std::collections::HashSet::new();
+        let fits = |f: &&(String, PathBuf)| !not.iter().any(|n| f.0.starts_with(n)) && f.0 != ORB_FILE && std::fs::metadata(&f.1).is_ok_and(|m| m.len() < 60_000);
+        self.files.iter().filter(fits).filter(|f| seen.insert(f.1.clone())).cloned().collect()
+    }
+}
+
 pub const BELL: usize = 7;
 /// The sound of picking up experience, which many songs use as one more bell. It has no number of its own in the format.
 pub const ORB: usize = INSTRUMENTS.len();
+pub const ORB_FILE: &str = "minecraft/random/orb.ogg";
 /// How many keys higher a bell has the pitch of the [`ORB`].
-pub const ORB_IS_HIGHER: i32 = 10;
+pub const ORB_IS_HIGHER: i32 = 9;
 
-/// All instruments' sounds and then the [`ORB`]'s. None if there is no Minecraft with all of them.
-pub fn load() -> Option<Vec<Vec<f32>>> {
+/// The sounds of the newest Minecraft that has all of the note blocks'. None if there is none.
+pub fn load() -> Option<Library> {
     let homes = [
         ("APPDATA", ".minecraft/assets"),
         ("APPDATA", "PrismLauncher/assets"),
@@ -59,19 +84,29 @@ pub fn load() -> Option<Vec<Vec<f32>>> {
 }
 
 /// Minecraft keeps its files under the hashes of what is in them, and lists of the names, one for each version it has run.
-fn load_from(assets: &Path) -> Option<Vec<Vec<f32>>> {
+fn load_from(assets: &Path) -> Option<Library> {
     let mut lists: Vec<PathBuf> = std::fs::read_dir(assets.join("indexes")).ok()?.filter_map(|f| Some(f.ok()?.path())).collect();
     // the newest version first
     lists.sort_by_key(|l| std::cmp::Reverse(std::fs::metadata(l).and_then(|m| m.modified()).ok()));
     lists.iter().find_map(|list| {
         let names = std::fs::read_to_string(list).ok()?;
-        INSTRUMENTS.iter().map(|i| i.file).chain(["random/orb"]).map(|file| sound(&assets.join("objects").join(place(&names, file)?))).collect()
+        let notes = INSTRUMENTS.iter().map(|i| i.file).chain(["random/orb"]).map(|file| sound(&assets.join("objects").join(place(&names, file)?))).collect::<Option<_>>()?;
+        let files = names.split("\"minecraft/sounds/").skip(1).filter_map(|rest| {
+            let name = &rest[..rest.find(".ogg\"")?];
+            Some((format!("minecraft/{name}.ogg"), assets.join("objects").join(hash(rest)?)))
+        });
+        let files = files.collect();
+        Some(Library { notes, files })
     })
 }
 
 /// Where in the objects a sound lies.
 fn place(names: &str, file: &str) -> Option<PathBuf> {
-    let entry = &names[names.find(&format!("\"minecraft/sounds/{file}.ogg\""))?..];
+    hash(&names[names.find(&format!("\"minecraft/sounds/{file}.ogg\""))?..])
+}
+
+/// The place that the first entry of a list names.
+fn hash(entry: &str) -> Option<PathBuf> {
     let entry = &entry[..entry.find('}')?];
     let hash = entry[entry.find("\"hash\"")? + 6..].split('"').nth(1)?;
     (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Path::new(&hash[..2]).join(hash))

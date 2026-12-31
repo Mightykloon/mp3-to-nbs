@@ -190,6 +190,12 @@ fn between(starts: &[(f64, f64)], from: f64, to: f64) -> Vec<(f64, f64)> {
 impl Paces {
     /// Finds the pace, and others where that one doesn't fit for long.
     pub fn find(starts: &[(f64, f64)], seconds: f64) -> Option<Self> {
+        let forced = crate::lab::num("RATE", 0.);
+        if forced > 0. {
+            let mut pace = Pace::at_rate(forced, starts, seconds);
+            pace.sure = pace.surely(starts);
+            return Some(Self(vec![(0., pace)]));
+        }
         let whole = Pace::find(starts, seconds)?;
         let mut all = Vec::new();
         Self::divide(starts, 0., seconds, whole, &mut all);
@@ -242,6 +248,40 @@ impl Paces {
     pub fn place(&self, at: f64) -> Option<(usize, i64)> {
         let i = self.part(at);
         Some((i, self.0[i].1.place(at - self.0[i].0)?))
+    }
+
+    /// The same with `by` ticks for each of these. None if those come faster than a song has them.
+    pub fn faster(&self, by: f64) -> Option<Self> {
+        let quick = |(from, p): &(f64, Pace)| {
+            let rate = p.rate * by;
+            (rate < 27.).then(|| (*from, Pace { rate, shift: p.shift.iter().map(|s| s * by).collect(), near: frame(rate).min(0.4 / rate), sure: p.sure }))
+        };
+        self.0.iter().map(quick).collect::<Option<_>>().map(Self)
+    }
+
+    /// The tick at a time, even if that is far off it, and by how many seconds it is.
+    pub fn nearest(&self, at: f64) -> ((usize, i64), f64) {
+        let i = self.part(at);
+        let (tick, off) = self.0[i].1.tick(at - self.0[i].0);
+        ((i, tick), off)
+    }
+
+    /// When all ticks up to a second are, and how far from them something may begin.
+    pub fn all(&self, seconds: f64) -> Vec<(f64, f64)> {
+        let mut all = Vec::new();
+        for (i, (from, pace)) in self.0.iter().enumerate() {
+            let to = self.0.get(i + 1).map_or(seconds, |p| p.0);
+            let mut at = from - pace.tick(0.).1;
+            while at < to {
+                if at >= *from {
+                    all.push((at, pace.near));
+                }
+                // to the next tick, wherever the shift has moved it
+                at += 1. / pace.rate;
+                at -= pace.tick(at - from).1;
+            }
+        }
+        all
     }
 
     /// Puts the ticks where strikes `(second, strength)` begin.

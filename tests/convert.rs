@@ -150,6 +150,7 @@ fn a_song_of_note_blocks_comes_back_block_for_block() {
     let dir = folder("blocks");
     let path = dir.join("blocks.wav");
     let sounds = made_up_sounds();
+    let library = mp3_to_nbs::sounds::Library::of(sounds.clone());
     let mut dice = dice(77);
     // harp with quieter echoes, bass, pling and drums at 9.5 ticks a second
     let mut song: Vec<(u32, u8, u8, u8)> = Vec::new();
@@ -183,7 +184,7 @@ fn a_song_of_note_blocks_comes_back_block_for_block() {
     }
     save(&path, &sound);
 
-    let done = convert_with(&path, &Options::default(), Some(&sounds), &|_| true).unwrap().unwrap();
+    let done = convert_with(&path, &Options::default(), Some(&library), &|_| true).unwrap().unwrap();
     assert_eq!(done.way, Way::Blocks);
     let (got, tempo) = blocks(&done.files[0]);
     assert_eq!(tempo, 9.5);
@@ -197,13 +198,13 @@ fn a_song_of_note_blocks_comes_back_block_for_block() {
     // without the drums
     let short = dir.join("short.wav");
     save(&short, &sound[..44100 * 14]);
-    let done = convert_with(&short, &Options { drums: false, ..Options::default() }, Some(&sounds), &|_| true).unwrap().unwrap();
+    let done = convert_with(&short, &Options { drums: false, ..Options::default() }, Some(&library), &|_| true).unwrap().unwrap();
     assert_eq!((done.way, done.drums), (Way::Blocks, 0));
     // without sounds to compare with it is music like any other
     let done = convert_with(&short, &Options::default(), None, &|_| true).unwrap().unwrap();
     assert_eq!(done.way, Way::NoSounds);
     // stopped on the way
-    assert!(convert_with(&short, &Options::default(), Some(&sounds), &|p| p < 0.5).unwrap().is_none());
+    assert!(convert_with(&short, &Options::default(), Some(&library), &|p| p < 0.5).unwrap().is_none());
     // and what is played on other instruments isn't taken for note blocks: here an organ
     let organ: Vec<f64> = (0..44100 * 14)
         .map(|i| {
@@ -215,7 +216,7 @@ fn a_song_of_note_blocks_comes_back_block_for_block() {
         .collect();
     let other = dir.join("organ.wav");
     save(&other, &organ);
-    assert_eq!(convert_with(&other, &Options::default(), Some(&sounds), &|_| true).unwrap().unwrap().way, Way::Listening);
+    assert_eq!(convert_with(&other, &Options::default(), Some(&library), &|_| true).unwrap().unwrap().way, Way::Listening);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
