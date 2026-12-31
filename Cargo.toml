@@ -5,7 +5,7 @@ edition = "2024"
 description = "Turns MP3s into Note Block Studio songs"
 
 [dependencies]
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "id3v2"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "id3v2", "ogg", "vorbis"] }
 
 [profile.release]
 lto = true

@@ -14,7 +14,8 @@
 [Note Block Studio](https://noteblock.studio), the editor for Minecraft's note blocks. Drop a file on its window, and the `.nbs`
 is saved beside the original.
 
-It works offline, is a single file of 1.2 MB, and needs nothing installed. A song of five minutes takes 2 to 3 seconds.
+It works offline and is a single file of 1.7 MB. Recordings of note blocks are recognised if Minecraft is installed, as their sounds
+are compared with the game's; without it the program still runs, but treats them like any other music.
 
 ```
                             mp3  -d- ->  nbs
@@ -45,27 +46,40 @@ It works offline, is a single file of 1.2 MB, and needs nothing installed. A son
 
 ## [ what it does ]
 
+There are two ways, and the program finds out by itself which one a file needs.
+
 ```
-   .-----------.        .------------------------.        .-----------.
-   | song.mp3  |        |  which notes?          |        | song.nbs  |
-   | song.wav  | -d- -> |  how loud, how long?   | -d- -> | song.mid  |
-   |           |        |  which drums?          |        | (if you   |
-   '-----------'        |  what speed?           |        |  want it) |
-                        '------------------------'        '-----------'
+                      .----------------------------------.
+                      |  is it made of note blocks?      |
+                      '----------------------------------'
+                          | yes                   | no
+                          v                       v
+              .---------------------.   .---------------------.
+              |  reads them off:    |   |  a best guess:      |
+              |  which instrument,  |   |  which notes, which |
+              |  key, tick, volume  |   |  drums, how loud    |
+              '---------------------'   '---------------------'
+                          |                       |
+                          '-----------.-----------'
+                                      v
+                              song.nbs, song.mid
 ```
 
-- **Finds the notes** of the whole mix, with their volume and their place between left and right.
-- **Finds the drums**: kick, snare and hat.
-- **Finds the speed.** A song with a steady beat gets ticks of its own, so that its notes fall on them. Otherwise it is 20 ticks a
-  second, the game's own pace.
-- **Only uses keys that a note block has.** The instrument tells how deep a note is:
+**A recording of note blocks**, from the game or from Note Block Studio, is taken apart into the sounds it was made of. All 16
+instruments are known, and the experience orb, which becomes a bell. A song of five minutes takes 10 to 15 seconds.
+
+**Any other music** goes through a network that hears notes. They are written for the instruments that reach that deep or high:
 
 ```
    F#1         F#2         F#3                     F#5                     F#7
     |---bass----|--guitar---|---------harp----------|---------bell----------|
 ```
 
-From F#1 to F#7 every note keeps its pitch. Lower and higher ones are moved by octaves until they fit.
+From F#1 to F#7 every note keeps its pitch. Lower and higher ones are moved by octaves until they fit. Kick, snare and hat are
+found too. A song of five minutes takes about 5 seconds.
+
+Both ways find the song's speed, so that its notes fall on ticks. Where there is no steady one it is 20 ticks a second, the game's own
+pace.
 
 ## [ how to use it ]
 
@@ -78,8 +92,8 @@ Dropping files on the program's icon works too.
 
     fewer  (normal)  more    how sure it must be of a note:
       |                |
-      |                '---  picks up quiet notes, and some wrong ones
-      '--------------------  a clean result
+      |                '---  picks up quiet notes, and more wrong ones
+      '--------------------  only what is certain
 ```
 
 Nothing is ever overwritten: a second try becomes `song (2).nbs`.
@@ -110,16 +124,26 @@ Nothing is ever overwritten: a second try becomes `song (2).nbs`.
 
 ## [ what to expect ]
 
-No program hears every note in a finished mix.
-
 ```
    .---------------------------.-------------------------------------------.
+   | a recording of note       | sounds very much like it; what is lost    |
+   | blocks                    | are the quietest notes under loud ones    |
    | a tune on one instrument  | comes out nearly complete                 |
-   | a full song               | loud notes are found, many quiet ones not |
+   | a full song               | a sketch: many notes, but not all, and    |
+   |                           | some wrong ones                           |
    | a voice                   | becomes notes, its words are lost         |
    | more than 50 minutes      | ( ;.;) too long                           |
    '---------------------------'-------------------------------------------'
 ```
+
+Measured on 21 recordings of note block songs, by playing the results back and comparing the sound with the recording (1 is the same):
+
+```
+   the sound as a whole     0.94
+   where notes begin        0.81
+```
+
+Other sounds in such a recording, like fireworks, cymbals or a voice, are left out. No program hears every note in a finished mix.
 
 ## [ how to build it ]
 
@@ -138,30 +162,33 @@ The program is then `target/release/mp3-to-nbs.exe`.
    song.mp3
       |
       v
-   audio.rs ........ reads the file, brings it to 22,050 samples a second
+   audio.rs ........ reads the file
       |
-      v
-   model.rs ........ Spotify's Basic Pitch network: how likely does each piano
-      |              key sound, and start? 86 times a second, in two looks:
-      |              at everything, and at the loud part only
-      |
-      +----------------------------.
-      v                            v
-   transcribe.rs                drums.rs
-   where notes may begin        where drums may be hit
-      |                            |
-      +----------------------------'
-      v
-   judge.rs ........ small networks decide which of these are real
-      |
-      v
-   tempo.rs ........ finds the song's ticks
-      |
-      +----------------------------.
-      v                            v
-   nbs.rs                       midi.rs
-   song.nbs                     song.mid
+      +-- made of note blocks ------------- anything else --.
+      v                                                     v
+   sounds.rs                                             model.rs
+   reads the note blocks' sounds from the                Spotify's Basic Pitch network: how likely
+   Minecraft that is installed                           does each piano key sound, and start?
+      |                                                     |
+      v                                                     v
+   blocks.rs                                             transcribe.rs, drums.rs
+   finds the sounds that together make the               where notes and drums may begin
+   recording: what is left of it without                    |
+   them gets as small as possible                           v
+      |                                                  judge.rs
+      v                                                  small networks decide which are real
+   pace.rs                                                  |
+   finds the ticks, also where a song                       v
+   changes its speed                                     tempo.rs
+      |                                                  finds the ticks
+      '-----------------------.-----------------------------'
+                              v
+                       nbs.rs, midi.rs
 ```
+
+A block's sound is always the same recording, only faster or slower. That is what makes reading them off possible: `blocks.rs` first
+learns from the clearest notes how exactly in tune the recording is, then takes sound after sound out of it. A note stays only if it
+explains more of the recording than chance would, and falls on a tick.
 
 `convert.rs` holds it all together. `window.rs` is the window and `screen.rs` draws its characters: all that you see in it is ASCII.
 
@@ -169,7 +196,9 @@ The program is then `target/release/mp3-to-nbs.exe`.
 
 - [Basic Pitch](https://github.com/spotify/basic-pitch) by Spotify, under the Apache License 2.0. Its weights are in this repository;
   [model/NOTICE.md](model/NOTICE.md) says what was changed.
-- [Symphonia](https://github.com/pdeljanov/Symphonia), which reads the MP3s.
+- [Symphonia](https://github.com/pdeljanov/Symphonia), which reads the MP3s and
+  Minecraft's sounds.
+- Minecraft's sounds belong to Mojang. They aren't in this repository or in the program: it reads them where the game has put them.
 
 ```
                                                                /\_/\

@@ -1,6 +1,6 @@
 //! What the window shows, drawn in ASCII. Nothing here knows about Windows.
 
-use crate::convert::{Detail, Done, Options};
+use crate::convert::{Detail, Done, Options, Way};
 use std::path::PathBuf;
 
 pub const COLUMNS: usize = 72;
@@ -200,6 +200,10 @@ fn finished(page: &mut Page, all: &[Finished], beat: u64) {
         for i in 0..26u64 {
             let column = (i * 29 + 7) % COLUMNS as u64;
             let row = (beat / 3 + i * 11) % (ROWS as u64 + 6);
+            // the title stays free
+            if row == 1 && (26..46).contains(&column) {
+                continue;
+            }
             page.put(column as isize, row as isize, ["d", "b", ".", "*"][(i % 4) as usize], if i % 5 == 0 { Ink::Green } else { Ink::Dim });
         }
     }
@@ -223,7 +227,7 @@ fn finished(page: &mut Page, all: &[Finished], beat: u64) {
         let (first, second, ink) = match &f.result {
             Ok(done) => {
                 let files: Vec<String> = done.files.iter().filter_map(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).collect();
-                let drums = if done.drums > 0 { format!(", {} drum hits", thousands(done.drums)) } else { String::new() };
+                let drums = if done.drums > 0 { format!(", {} drum hit{}", thousands(done.drums), if done.drums == 1 { "" } else { "s" }) } else { String::new() };
                 let long = done.seconds as u64;
                 (files.join(" and "), format!("{} notes{drums}, {:.2} ticks a second, {}:{:02} long", thousands(done.notes), done.grid.rate, long / 60, long % 60), Ink::Green)
             }
@@ -237,10 +241,22 @@ fn finished(page: &mut Page, all: &[Finished], beat: u64) {
     if all.len() > room {
         clear(page, 4, row, 64, 1);
         page.put(5, row, &format!("and {} more", all.len() - room), Ink::Dim);
+        row += 1;
+    }
+    let guesses = all.iter().filter(|f| f.result.as_ref().is_ok_and(|d| d.way != Way::Blocks)).count();
+    if all.len() > 1 && guesses > 0 {
+        clear(page, 4, row, 64, 1);
+        page.put(5, row, &format!("{guesses} of {}, not made of note blocks, i could only guess", all.len()), Ink::Dim);
     }
     if all.len() == 1 && good == 1 {
         clear(page, 4, row, 64, 2);
-        page.put(5, row, "saved next to the original", Ink::Dim);
+        let way = match all[0].result.as_ref().map(|d| d.way) {
+            Ok(Way::Blocks) => "it was made of note blocks, so i read them off",
+            Ok(Way::NoSounds) => "my best guess: without minecraft i don't know its sounds",
+            _ => "it isn't made of note blocks, so this is my best guess",
+        };
+        page.put(5, row, way, Ink::Plain);
+        page.put(5, row + 1, "saved next to the original", Ink::Dim);
     }
     clear(page, 4, 21, 64, 3);
     let mut column = 5;
@@ -291,9 +307,9 @@ mod tests {
         page.cells.chunks(COLUMNS).map(|r| r.iter().map(|c| c.0 as char).collect::<String>().trim_end().to_string() + "\n").collect()
     }
 
-    fn done(name: &str) -> Finished {
+    fn done(name: &str, way: Way) -> Finished {
         let grid = Grid { rate: 9.5, start: 0., steady: true };
-        Finished { name: name.into(), result: Ok(Done { files: vec![format!("C:/music/{name}.nbs").into()], notes: 5847, drums: 1636, grid, seconds: 279. }) }
+        Finished { name: name.into(), result: Ok(Done { files: vec![format!("C:/music/{name}.nbs").into()], notes: 5847, drums: 1636, grid, seconds: 279., way }) }
     }
 
     /// Run with --nocapture to look at the pages.
@@ -301,13 +317,15 @@ mod tests {
     fn every_page_says_what_it_must_and_its_buttons_can_be_clicked() {
         let options = Options::default();
         let failed = || Finished { name: "notes.txt".into(), result: Err("it isn't an MP3 or WAV file".into()) };
-        let many: Vec<Finished> = (0..9).map(|i| if i == 7 { failed() } else { done(&format!("a very long name {i} ").repeat(6)) }).collect();
+        let many: Vec<Finished> = (0..9).map(|i| if i == 7 { failed() } else { done(&format!("a very long name {i} ").repeat(6), if i < 3 { Way::Listening } else { Way::Blocks }) }).collect();
         let pages = [
             (Scene::Waiting, vec!["drag and drop an mp3 here", "[ select a file ]", "[x] drums", "(normal)"], vec![Action::Select, Action::Drums, Action::Midi, Action::Less, Action::Normal, Action::More]),
             (Scene::Working { name: "A Song.mp3", shown: 0.47, at: 2, of: 3 }, vec!["A Song.mp3  (2 of 3)", "47%", "####>..."], vec![Action::Cancel]),
-            (Scene::Finished(&[done("song")]), vec!["done!", "song.nbs", "5,847 notes, 1,636 drum hits, 9.50 ticks a second, 4:39 long"], vec![Action::Show, Action::Again]),
+            (Scene::Finished(&[done("song", Way::Blocks)]), vec!["done!", "song.nbs", "5,847 notes, 1,636 drum hits, 9.50 ticks a second, 4:39 long", "i read them off"], vec![Action::Show, Action::Again]),
+            (Scene::Finished(&[done("song", Way::Listening)]), vec!["done!", "it isn't made of note blocks, so this is my best guess"], vec![Action::Show, Action::Again]),
+            (Scene::Finished(&[done("song", Way::NoSounds)]), vec!["done!", "without minecraft i don't know its sounds"], vec![Action::Show, Action::Again]),
             (Scene::Finished(&[failed()]), vec!["that didn't work", "it isn't an MP3 or WAV file", ";.;"], vec![Action::Again]),
-            (Scene::Finished(&many), vec!["8 of 9 worked", "notes.txt", "and 4 more"], vec![Action::Show, Action::Again]),
+            (Scene::Finished(&many), vec!["8 of 9 worked", "notes.txt", "and 4 more", "3 of 9, not made of note blocks, i could only guess", " mp3  ", "  nbs"], vec![Action::Show, Action::Again]),
         ];
         for (scene, says, can) in pages {
             for beat in 0..300 {

@@ -11,5 +11,5 @@ uses them, `src/model.rs`, is new. `reference.f32` is what the original network 
 
 # Libraries inside the program
 
-- symphonia (reads MP3 and WAV), Mozilla Public License 2.0: https://github.com/pdeljanov/Symphonia
+- symphonia (reads MP3, WAV and Minecraft's OGG sounds), Mozilla Public License 2.0: https://github.com/pdeljanov/Symphonia
 - windows-sys (the window), MIT or Apache License 2.0: https://github.com/microsoft/windows-rs
