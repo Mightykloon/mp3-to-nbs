@@ -66,7 +66,8 @@ There are two ways, and the program finds out by itself which one a file needs.
 ```
 
 **A recording of note blocks**, from the game or from Note Block Studio, is taken apart into the sounds it was made of. All 16
-instruments are known, and the experience orb, which becomes a bell. A song of five minutes takes 10 to 15 seconds.
+instruments are known, and the experience orb. Other sounds of the game that a song plays are looked for too and written as
+instruments of their own, but not reliably yet: see below.
 
 **Any other music** goes through a network that hears notes. They are written for the instruments that reach that deep or high:
 
@@ -177,7 +178,16 @@ Measured on 21 recordings of note block songs, by playing the results back and c
    where notes begin        0.81
 ```
 
-Other sounds in such a recording, like fireworks, cymbals or a voice, are left out. No program hears every note in a finished mix.
+These two numbers are from an older version. Since then it is counted note by note, for two recordings whose notes are known:
+
+| | of the notes written, right | of the real notes, found |
+|---|---|---|
+| Ambient Caves | 99% | 96% |
+| Abstract Ringing | 98% | 95% |
+
+In made-up songs that also play some of the game's other sounds it is less sure: of six, two came out almost complete, two with many
+wrong or missing notes, and two weren't recognised as note blocks at all. Voices are left out. No program hears every note in a
+finished mix.
 
 ## [ how to build it ]
 

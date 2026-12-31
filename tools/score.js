@@ -15,6 +15,8 @@ const used=new Set(),missed=[],dv=[];const pairs=[];for(const n of T){for(const 
 for(const n of T)if(!got.has(n))missed.push(n);const lo=off(0)-0.03,hi=end+off(end)+0.06;const inside=G.filter(a=>a.at>=lo&&a.at<=hi),wrong=inside.filter(a=>!used.has(a));
 const P=got.size/inside.length,R=got.size/T.length,p=v=>(100*v).toFixed(1);
 console.log(gf.split('/').pop().padEnd(24),'right',p(P),'found',p(R),'F',p(2*P*R/(P+R)),`| ${got.size} hits ${missed.length} missed ${wrong.length} wrong of ${T.length} | offset ${best.path[0].toFixed(2)}..${best.path[best.path.length-1].toFixed(2)}`);
+// the sounds that no note block has, by themselves
+const other=l=>l.filter(n=>!I.includes(n.i)).length,all=other(T);if(all||other(inside))console.log('  other sounds:',`${other([...got])} hits ${other(missed)} missed ${other(wrong)} wrong of ${all}`);
 if(!process.env.Q){const cnt=l=>{const o={};l.forEach(n=>o[n.i]=(o[n.i]||0)+1);return Object.entries(o).map(([k,v])=>k+' '+v).join(', ')};
 console.log('  missed:',cnt(missed),'| wrong:',cnt(wrong),'| truth:',cnt(T));
 const q=[1,3,6,10,15,20,30,41,101];console.log('  missed by true volume:',q.slice(0,-1).map((v,i)=>`${v}+: ${missed.filter(n=>n.v>=v&&n.v<q[i+1]).length}/${T.filter(n=>n.v>=v&&n.v<q[i+1]).length}`).join('  '));
