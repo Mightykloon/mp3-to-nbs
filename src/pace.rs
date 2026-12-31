@@ -250,6 +250,36 @@ impl Paces {
         Some((i, self.0[i].1.place(at - self.0[i].0)?))
     }
 
+    /// How many times as many ticks the song has, told by where the strikes `(second, strength)` lie that begin between these. The loud
+    /// ones may leave out every second tick, or two of three. None if there is nothing on ticks between, only strays all over.
+    pub fn missing(&self, starts: &[(f64, f64)]) -> Option<f64> {
+        const PARTS: usize = 24;
+        // all of the time between two ticks, in parts, and what begins there: how much and how often
+        let mut parts = [(0f64, 0f64); PARTS];
+        for &(at, much) in starts {
+            let i = self.part(at);
+            let pace = &self.0[i].1;
+            let part = (pace.tick(at - self.0[i].0).1 * pace.rate * PARTS as f64).round().rem_euclid(PARTS as f64) as usize % PARTS;
+            parts[part] = (parts[part].0 + much, parts[part].1 + 1.);
+        }
+        let near = |part: usize, by: usize| (0..by).any(|k| part.abs_diff(k * PARTS / by).min(PARTS - part.abs_diff(k * PARTS / by)) <= 1);
+        // what is close to a tick that is known may be that one's
+        let open = |part: &usize| (3..=PARTS - 3).contains(part);
+        let mean = |which: &dyn Fn(usize) -> bool| {
+            let all: Vec<(f64, f64)> = (0..PARTS).filter(|p| open(p) && which(*p)).map(|p| parts[p]).collect();
+            let sum = all.iter().fold((0., 0.), |s, p| (s.0 + p.0, s.1 + p.1));
+            (sum.0 / all.len() as f64, sum.1 / all.len() as f64, sum.1)
+        };
+        let stands_out = |by: usize| {
+            let (on, off) = (mean(&|p| near(p, by)), mean(&|p| !near(p, by)));
+            if crate::lab::num("SHOW", 0.) > 0. {
+                eprintln!("{by} times the ticks: {on:?} on them, {off:?} between");
+            }
+            (on.2 >= 12. && on.1 > 1.5 * off.1).then_some(on.0 / off.0.max(1e-9)).filter(|much| *much > 1.8)
+        };
+        [2, 3].into_iter().filter(|by| self.faster(*by as f64).is_some()).filter_map(|by| Some((by, stands_out(by)?))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|b| b.0 as f64)
+    }
+
     /// The same with `by` ticks for each of these. None if those come faster than a song has them.
     pub fn faster(&self, by: f64) -> Option<Self> {
         let quick = |(from, p): &(f64, Pace)| {
@@ -359,6 +389,20 @@ mod tests {
             // 11.98 is a song at 12 whose recording runs slow
             assert!((written - (rate * 8.).round() / 8.).abs() < 1e-9, "{rate}: {written}");
             assert_eq!([ticks[1] - ticks[0], ticks[2] - ticks[1]], [4, 4]);
+        }
+    }
+
+    #[test]
+    fn soft_notes_show_the_ticks_between() {
+        // all that is loud is on every second or third tick (6 of 12 or 18 a second), and what is soft on all of them
+        for (by, soft) in [(None, 0), (Some(2.), 2), (Some(3.), 3)] {
+            let loud = strikes(6., 0., 150., 0.004);
+            let paces = Paces::find(&loud, 150.).unwrap();
+            let (mut dice, mut all) = (dice(), loud);
+            all.extend((0..900 * soft).filter(|t| t % soft.max(1) != 0 && t % 5 < 2).map(|t| (0.21 + t as f64 / 6. / soft as f64, 0.15)));
+            // and strays all over, as the ends of loud notes leave them
+            all.extend((0..300).map(|_| (dice() * 150., 0.1)));
+            assert_eq!(paces.missing(&all), by, "{soft}");
         }
     }
 

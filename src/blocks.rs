@@ -138,17 +138,11 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
     }
     song.only_ticks(&bank, pace.as_ref());
     song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 4);
-    if let Some(found) = &mut pace && crate::lab::num("RATE", 0.) == 0. {
-        // the loud notes may leave out every second tick, or two of three, where only soft ones are: does it fit better with them?
-        let slow = song.unexplained_at(&bank, found, loud);
-        let best = [2., 3.].iter().filter_map(|by| found.faster(*by)).map(|p| (song.unexplained_at(&bank, &p, loud), p)).min_by(|a, b| a.0.total_cmp(&b.0));
-        if std::env::var_os("SHOW").is_some() {
-            eprintln!("unexplained {slow:.4}, faster {:?}", best.as_ref().map(|b| b.0));
-        }
-        if let Some((left, faster)) = best.filter(|b| b.0 < slow * crate::lab::num("QUICKER", 0.8) as f32) {
-            let _ = left;
-            *found = faster;
-        }
+    if let Some(found) = &mut pace
+        && let Some(by) = found.missing(&song.soft_starts(&bank, loud))
+        && let Some(faster) = found.faster(by)
+    {
+        *found = faster;
     }
     for (i, round) in LAST.iter().enumerate() {
         if !progress(0.6 + 0.12 * i as f32) {
@@ -463,8 +457,27 @@ impl Bank {
     }
 }
 
-/// Brings the keys' tunings, `(cents, how sure)` for each sound of the bank, onto a curve that all instruments share.
-fn curved(found: &[(f32, f32)]) -> Vec<f32> {
+/// How a sound of the recording is tuned.
+#[derive(Clone, Debug)]
+struct Tuned {
+    cents: f32,
+    /// 0 where nothing is known of it.
+    sure: f32,
+    /// How well it fits at each tuning that was tried, `(cents, share of its loudest notes that is explained, summed up)`.
+    fits: Vec<(f32, f32)>,
+}
+
+impl Tuned {
+    /// How well it fits at a tuning, by the nearest one that was tried.
+    fn fit(&self, cents: f32) -> f32 {
+        self.fits.iter().min_by(|a, b| (a.0 - cents).abs().total_cmp(&(b.0 - cents).abs())).map_or(0., |f| f.1)
+    }
+}
+
+/// Brings the tunings of the bank's sounds onto a curve that all instruments share. A key leaves it only if `exact`, and if all
+/// that is heard of it fits clearly better elsewhere.
+fn curved(tuned: &[Tuned], exact: bool) -> Vec<f32> {
+    let found: Vec<(f32, f32)> = tuned.iter().map(|t| (t.cents, t.sure)).collect();
     // around every key the line that most of the sure ones are near to
     let curve: Vec<f32> = (0..KEYS)
         .map(|key| {
@@ -492,8 +505,16 @@ fn curved(found: &[(f32, f32)]) -> Vec<f32> {
     if crate::lab::num("SHOW", 0.) > 0. {
         eprintln!("curve {}", curve.iter().map(|c| format!("{c:.1}")).collect::<Vec<_>>().join(" "));
     }
-    let stray = crate::lab::num("STRAY", 1.) as f32;
-    found.iter().enumerate().map(|(i, f)| if f.1 > 0. && (f.0 - curve[i % KEYS]).abs() <= stray { f.0 } else { curve[i % KEYS] }).collect()
+    let centre: Vec<f32> = (0..KEYS)
+        .map(|key| {
+            let all: Vec<&Tuned> = (key..tuned.len()).step_by(KEYS).filter(|i| !NOISE.contains(&(i / KEYS)) && i / KEYS != KICK).map(|i| &tuned[i]).collect();
+            let fit = |cents: f32| all.iter().map(|t| t.fit(cents)).sum::<f32>() - 0.005 * (cents - curve[key]).powi(2);
+            let tries = all.iter().filter(|_| exact).flat_map(|t| t.fits.iter().map(|f| f.0)).chain([curve[key]]);
+            tries.map(|cents| (cents, fit(cents))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
+        })
+        .collect();
+    // the first, inexact time each sound may still be anywhere near
+    found.iter().enumerate().map(|(i, f)| if f.1 > 0. && (f.0 - centre[i % KEYS]).abs() <= if exact { 1. } else { 8. } { f.0 } else { centre[i % KEYS] }).collect()
 }
 
 /// Where one sound explains more than anywhere near.
@@ -687,34 +708,15 @@ impl Song {
         self.sweep(bank, slide, None);
     }
 
-    /// How much of the loudest half minute is left unexplained if it is played on these ticks.
-    fn unexplained_at(&self, bank: &Bank, pace: &Paces, loud: f32) -> f32 {
-        let length = (30 * RATE as usize).min(self.left.len());
-        let energy = |s: &Strike| s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum::<f32>();
-        let busy = |from: usize| self.strikes.iter().filter(|s| (from..from + length).contains(&(s.at / 2))).map(energy).sum::<f32>();
-        let from = (0..=self.left.len() - length).step_by(5 * RATE as usize).max_by(|&a, &b| busy(a).total_cmp(&busy(b))).unwrap_or(0);
-        let part = from..from + length;
+    /// When all strikes begin, in seconds, and how strong they are, with the soft ones wherever they are: also between the ticks.
+    fn soft_starts(&self, bank: &Bank, loud: f32) -> Vec<(f64, f64)> {
         let mut song = Song { left: self.left.clone(), strikes: self.strikes.clone(), playing: self.playing.clone() };
-        let times = song.fill(bank, pace, loud * 0.3);
-        // beyond the part everything stays as it is
-        let mut times = times.into_iter();
-        let mut kept = Vec::new();
-        song.strikes.retain(|s| {
-            let time = times.next().unwrap();
-            let stays = part.contains(&(s.at / 2)) || !s.notes.is_empty();
-            if stays {
-                kept.push(time.filter(|_| part.contains(&(s.at / 2))));
-            }
-            stays
-        });
-        song.offer(bank, 0.45);
-        song.retime(bank, &kept);
-        for _ in 0..12 {
-            song.settle(bank, 0);
-        }
-        song.drop_faint(bank, loud * 0.001, 0.05);
-        (0..4).for_each(|_| song.settle(bank, 0));
-        dot(&song.left[part.clone()], &song.left[part]) / loud
+        let [round, ..] = &LAST;
+        let floor = loud * round.floor;
+        song.find(bank, floor, round);
+        song.improve(bank, floor, round.share, 0);
+        song.improve(bank, floor, round.share, 12);
+        song.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, (s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum::<f32>() / loud).sqrt() as f64)).collect()
     }
 
     /// The places of the strikes that leave the most unexplained, in samples.
@@ -964,16 +966,19 @@ impl Song {
                 places.iter().map(|(half, alone)| dot(alone, &waves[*half]).max(0.).powi(2)).sum::<f32>() / power * (1. - (cents - old).abs() * 0.0003)
             };
             if places.is_empty() {
-                return (old, 0.);
+                return Tuned { cents: old, sure: 0., fits: Vec::new() };
             }
             let tries: Vec<f32> = (0..=(2. * reach / step) as usize).map(|k| old - reach + k as f32 * step).filter(|c| (-26. ..=14.).contains(c)).collect();
             let all: Vec<f32> = tries.iter().map(|&c| fit(c)).collect();
             let best = (0..all.len()).max_by(|&a, &b| all[a].total_cmp(&all[b])).unwrap();
             // sure if it fits well there and worse a little beside
             let own: f32 = places.iter().map(|(_, alone)| dot(alone, alone)).sum();
-            (tries[best], (all[best] / own.max(1e-12)).powi(2) * places.len() as f32)
+            let count = places.len() as f32;
+            let fits = tries.iter().zip(&all).map(|(&c, fit)| (c, fit / own.max(1e-12) * count)).collect();
+            Tuned { cents: tries[best], sure: (all[best] / own.max(1e-12)).powi(2) * count, fits }
         });
-        let cents = curved(&cents);
+        // by short pieces, what sounds along with a note bends its tuning
+        let cents = curved(&cents, length > 5000);
         for s in &self.strikes {
             put(&mut self.left, 0, bank, s, 1.);
         }
