@@ -121,8 +121,11 @@ impl Pace {
         let (mine, its) = (hold(self), hold(slower));
         let strays = (1. - mine) / (1. - part(self.rate));
         let chance = strays * (part(self.rate) - part(slower.rate));
+        // if all that the slower one misses were strays, so many of them could be on the other ticks by luck
+        let all_strays = (1. - its) / (1. - part(slower.rate)) * (part(self.rate) - part(slower.rate));
+        let luck = all_strays + 2. * (all_strays / starts.len() as f64).sqrt();
         // ticks so close that nearly everything is near one prove nothing
-        2. * near * self.rate < 0.75 && mine - its > 1.5 * chance && mine - its - chance > 0.022
+        2. * near * self.rate < 0.75 && mine - its > luck && mine - its > 1.5 * chance && mine - its - chance > 0.022
     }
 
     /// Finds the pace of a song from where its strikes begin, `(second, strength)`. None if they follow none.
@@ -166,7 +169,14 @@ impl Pace {
         let mut now = Self::at_rate(rate, starts, seconds);
         // slower as long as only strays are lost by it, or else faster if there are strikes between the ticks
         let mut slowed = false;
-        while let Some(slower) = [3., 2.].iter().filter_map(|by| at(now.rate / by)).find(|s| now.rate > FASTEST || !now.needed(s, starts)) {
+        // no song is as fast as that: every second or third of these ticks is one
+        if now.rate > FASTEST
+            && let Some(slower) = [2., 3., 4.].iter().filter_map(|by| at(now.rate / by)).max_by(|a, b| a.surely(starts).total_cmp(&b.surely(starts)))
+        {
+            now = slower;
+            slowed = true;
+        }
+        while let Some(slower) = [3., 2.].iter().filter_map(|by| at(now.rate / by)).find(|s| !now.needed(s, starts)) {
             now = slower;
             slowed = true;
         }
@@ -190,12 +200,6 @@ fn between(starts: &[(f64, f64)], from: f64, to: f64) -> Vec<(f64, f64)> {
 impl Paces {
     /// Finds the pace, and others where that one doesn't fit for long.
     pub fn find(starts: &[(f64, f64)], seconds: f64) -> Option<Self> {
-        let forced = crate::lab::num("RATE", 0.);
-        if forced > 0. {
-            let mut pace = Pace::at_rate(forced, starts, seconds);
-            pace.sure = pace.surely(starts);
-            return Some(Self(vec![(0., pace)]));
-        }
         let whole = Pace::find(starts, seconds)?;
         let mut all = Vec::new();
         Self::divide(starts, 0., seconds, whole, &mut all);
@@ -273,7 +277,7 @@ impl Paces {
         let stands_out = |by: usize| {
             let (on, off) = (mean(&|p| near(p, by)), mean(&|p| !near(p, by)));
             if crate::lab::num("SHOW", 0.) > 0. {
-                eprintln!("{by} times the ticks: {on:?} on them, {off:?} between");
+                eprintln!("{by} times the ticks: {on:?} on them, {off:?} between {:?}", parts.map(|p| format!("{:.1}/{}", p.0, p.1)).join(" "));
             }
             (on.2 >= 12. && on.1 > 1.5 * off.1).then_some(on.0 / off.0.max(1e-9)).filter(|much| *much > 1.8)
         };
@@ -404,6 +408,14 @@ mod tests {
             all.extend((0..300).map(|_| (dice() * 150., 0.1)));
             assert_eq!(paces.missing(&all), by, "{soft}");
         }
+    }
+
+    #[test]
+    fn a_pace_too_fast_for_a_song_is_halved() {
+        // everything on every second tick of 12 is just as well on every fourth of 24
+        let starts: Vec<(f64, f64)> = strikes(6., 0., 40., 0.002).into_iter().collect();
+        let paces = Paces::find(&starts, 40.).unwrap();
+        assert!([6., 12.].iter().any(|r| (paces.0[0].1.rate - r).abs() < 0.05) && paces.sure() > 0.8, "{paces:?}");
     }
 
     #[test]

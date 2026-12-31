@@ -204,27 +204,36 @@ pub struct Ears {
 }
 
 impl Ears {
+    /// Of all that is in the library; "note 3" is what a sound is called that has no file.
     pub fn new(library: &Library) -> Self {
-        Self::of(&library.playable())
+        let files = library.playable();
+        if files.is_empty() {
+            return Self::with(library.notes.iter().enumerate().map(|(i, sound)| (format!("note {i}"), sound.clone())).collect());
+        }
+        Self::of(&files)
     }
 
     fn of(files: &[(String, PathBuf)]) -> Self {
         let sounds = together(files.len(), |i| {
             let Ok(audio) = audio::read(&files[i].1) else { return Vec::new() };
-            let mut sound = audio::resample(&audio.left, audio.rate, FULL);
+            audio::resample(&audio.left, audio.rate, FULL)
+        });
+        Self::with(files.iter().map(|f| f.0.clone()).zip(sounds).collect())
+    }
+
+    /// Of sounds at [`FULL`] and what they are called.
+    fn with(sounds: Vec<(String, Vec<f32>)>) -> Self {
+        // what is the same to the last sample is one sound
+        let mut same: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut names: Vec<Vec<String>> = Vec::new();
+        let mut kept = Vec::new();
+        for (name, mut sound) in sounds {
             sound.truncate((LONGEST * 2. * FULL as f64) as usize);
             // the silence at the end is none of it
             let top = sound.iter().fold(0f32, |m, v| m.max(v.abs()));
             while sound.last().is_some_and(|v| v.abs() < top * 0.002) {
                 sound.pop();
             }
-            sound
-        });
-        // what is the same to the last sample is one sound
-        let mut same: HashMap<Vec<u32>, usize> = HashMap::new();
-        let mut names: Vec<Vec<String>> = Vec::new();
-        let mut kept = Vec::new();
-        for (sound, (name, _)) in sounds.into_iter().zip(files) {
             if sound.len() < 200 {
                 continue;
             }
@@ -234,7 +243,7 @@ impl Ears {
                 kept.push(sound);
                 names.push(Vec::new());
             }
-            names[place].push(name.clone());
+            names[place].push(name);
         }
         let sounds = kept;
         let shaper = Shaper::new();
@@ -244,6 +253,11 @@ impl Ears {
             (i, (0..SPEEDS).map(|step| template(&shaper, &sounds[i], sets_in, speed(step))).collect())
         });
         Self { shaper, files: names, sounds, templates }
+    }
+
+    /// A sound at [`FULL`].
+    pub fn sound(&self, sound: usize) -> &[f32] {
+        &self.sounds[sound]
     }
 
     /// The files of a sound: several if they hold the same.
@@ -676,23 +690,23 @@ pub fn hear(audio: &Audio, ears: &Ears, (from, to): (f64, f64), progress: &(dyn 
         let (first, last) = ((start - BESIDE).max(0.), end + BESIDE);
         let cut = |side: &[f32]| side[((first * audio.rate as f64) as usize).min(side.len())..((last * audio.rate as f64) as usize).min(side.len())].to_vec();
         let piece = Audio { rate: audio.rate, left: cut(&audio.left), right: cut(&audio.right) };
-        let mut found = hear_piece(&piece, ears, &|p| progress((i as f32 + p) / count as f32))?;
+        let mut found = hear_piece(&piece, ears, 5, &|p| progress((i as f32 + p) / count as f32))?;
         found.iter_mut().for_each(|f| f.at += first);
         all.extend(found.into_iter().filter(|f| (i == 0 || f.at >= start) && (f.at < end)));
     }
     Some(all)
 }
 
-fn hear_piece(audio: &Audio, ears: &Ears, progress: &(dyn Fn(f32) -> bool + Sync)) -> Option<Vec<Found>> {
-    const PASSES: usize = 5;
+/// The same for a short recording as a whole. The more `passes`, the more of what is covered by other sounds is found.
+pub fn hear_piece(audio: &Audio, ears: &Ears, passes: usize, progress: &(dyn Fn(f32) -> bool + Sync)) -> Option<Vec<Found>> {
     const GUESSES: usize = 30;
     let turn = Transforms::new();
     let [mut left, sides @ ..] = prepared(audio);
     let least = 25.;
     let mut taken: Vec<Taken> = Vec::new();
     let mut kin = HashMap::new();
-    for pass in 0..PASSES {
-        if !progress(pass as f32 / PASSES as f32) {
+    for pass in 0..passes {
+        if !progress(pass as f32 / passes as f32) {
             return None;
         }
         let shape = ears.shaper.shape(&left, 0, left.len() / HOP);

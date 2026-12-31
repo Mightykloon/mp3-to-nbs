@@ -1,118 +1,82 @@
 //! The game's other sounds, which songs use as instruments of their own: fireworks, anvils, explosions, whatever there is. Tells
-//! which of them are in a recording, by what the note blocks leave unexplained.
+//! which of them are in a recording of a song, by listening closely to some pieces of it.
 
-use crate::audio;
-use crate::signal::{Fft, add, dot, faster, together};
-use crate::sounds::{Library, RATE as FULL};
-use std::path::PathBuf;
+use crate::audio::Audio;
+use crate::ears::{Ears, hear_piece};
+use crate::sounds::{Library, ORB_FILE};
 
-/// How much of a sound's beginning is compared, in samples at the rate of the search.
-const LENGTH: usize = 2048;
-const SIZE: usize = 4096;
-/// How far from a strike its sounds may begin.
-const AWAY: usize = 48;
-const KEYS: usize = 25;
+/// How many pieces are listened to and how long they are, in seconds.
+const PIECES: usize = 3;
+const LONG: f64 = 10.;
 
 /// One of the game's sounds.
 #[derive(Clone, Debug)]
 pub struct Effect {
-    /// Its file, as Note Block Studio names it: "minecraft/random/orb.ogg".
+    /// Its file, as Note Block Studio names it: "minecraft/random/glass1.ogg".
     pub file: String,
-    /// At [`FULL`].
     pub sound: Vec<f32>,
 }
 
-/// Finds the sounds that explain what is `left` at `places` (samples at `rate`). `cents` tells how far off each key is, `shape` does to
-/// a wave what was done to the recording.
-pub fn find(left: &[f32], places: &[usize], library: &Library, cents: &[f32], rate: u32, shape: &(dyn Fn(&[f32]) -> Vec<f32> + Sync), most: usize) -> Vec<Effect> {
-    let fft = Fft::new(SIZE);
-    let mut here: Vec<Vec<f32>> = places.iter().filter(|&&p| p >= AWAY && p + SIZE < left.len()).map(|&p| left[p - AWAY..p - AWAY + SIZE].to_vec()).collect();
-    if here.len() < 3 {
-        return Vec::new();
-    }
-    let all: Vec<(String, PathBuf)> = library.others();
-    let loaded: Vec<Option<Vec<f32>>> = together(all.len(), |i| {
-        let audio = audio::read(&all[i].1).ok()?;
-        let mut sound = audio::resample(&audio.left, audio.rate, FULL);
-        sound.truncate(3 * FULL as usize);
-        (sound.len() > 400).then_some(sound)
-    });
-    let wave = |i: usize, key: usize| -> Option<Vec<f32>> {
-        let sound = loaded[i].as_ref()?;
-        let speed = 2f64.powf((key as f64 - 12.) / 12. + cents[key] as f64 / 1200.);
-        let need = (LENGTH as f64 * FULL as f64 / rate as f64 * speed) as usize + 200;
-        let mut wave = shape(&audio::resample(&faster(&sound[..sound.len().min(need)], speed), FULL, rate));
-        wave.truncate(LENGTH);
-        (dot(&wave, &wave) > 1e-9).then_some(wave)
-    };
-    let spectrum = |x: &[f32]| {
-        let (mut re, mut im) = (x.to_vec(), vec![0f32; SIZE]);
-        re.resize(SIZE, 0.);
-        fft.run(&mut re, &mut im);
-        (re, im)
-    };
-    // the best key of a sound at a place: (share of what is there, key, lag, volume)
-    let look = |spectra: &[(Vec<f32>, Vec<f32>)], energy: &[f32], i: usize| -> Vec<(f32, usize, usize, f32)> {
-        let mut best = vec![(0f32, 0, 0, 0f32); spectra.len()];
-        for key in 0..KEYS {
-            let Some(wave) = wave(i, key) else { continue };
-            let power = dot(&wave, &wave);
-            let (wr, wi) = spectrum(&wave);
-            for pair in (0..spectra.len()).step_by(2) {
-                // two places in one transform: one in the real part, one in the imaginary
-                let (ar, ai) = &spectra[pair];
-                let none = (Vec::new(), Vec::new());
-                let (br, bi) = spectra.get(pair + 1).unwrap_or(&none);
-                let (mut re, mut im) = (vec![0f32; SIZE], vec![0f32; SIZE]);
-                for k in 0..SIZE {
-                    let (pr, pi) = (ar[k] * wr[k] + ai[k] * wi[k], ai[k] * wr[k] - ar[k] * wi[k]);
-                    let (qr, qi) = if br.is_empty() { (0., 0.) } else { (br[k] * wr[k] + bi[k] * wi[k], bi[k] * wr[k] - br[k] * wi[k]) };
-                    // conjugated, for a forward transform to be the inverse one
-                    (re[k], im[k]) = (pr - qi, -(pi + qr));
-                }
-                fft.run(&mut re, &mut im);
-                for lag in 0..2 * AWAY {
-                    for (j, v) in [(pair, re[lag]), (pair + 1, -im[lag])] {
-                        let v = v / SIZE as f32;
-                        if j < best.len() && v > 0. {
-                            let share = v * v / power / energy[j];
-                            if share > best[j].0 {
-                                best[j] = (share, key, lag, v / power);
-                            }
-                        }
-                    }
-                }
+pub enum Found {
+    Effects(Vec<Effect>),
+    /// There aren't even note blocks in it.
+    NoNotes,
+    Stopped,
+}
+
+/// Finds which sounds a song plays beside its notes.
+pub fn find(audio: &Audio, library: &Library, progress: &(dyn Fn(f32) -> bool + Sync)) -> Found {
+    let seconds = audio.left.len() as f64 / audio.rate as f64;
+    // from all over it, but not its very beginning and end
+    let pieces: Vec<Audio> = (0..PIECES)
+        .map(|i| (seconds - LONG).max(0.) * (i as f64 + 0.5) / PIECES as f64)
+        .take(if seconds < 2. * LONG { 1 } else { PIECES })
+        .map(|from| {
+            let part = |side: &[f32]| side[(from * audio.rate as f64) as usize..(((from + LONG) * audio.rate as f64) as usize).min(side.len())].to_vec();
+            Audio { rate: audio.rate, left: part(&audio.left), right: part(&audio.right) }
+        })
+        .collect();
+    let ears = Ears::new(library);
+    // for each sound how often it was heard and how surely in all
+    let mut heard: Vec<(usize, usize, f32)> = Vec::new();
+    let (mut notes, mut quiet) = (0, 0);
+    for (i, piece) in pieces.iter().enumerate() {
+        let Some(found) = hear_piece(piece, &ears, 3, &|p| progress((i as f32 + p) / pieces.len() as f32)) else { return Found::Stopped };
+        // other music has hardly anything that is exactly like a sound of the game
+        let clear = found.iter().filter(|f| f.sure > 0.8).count();
+        if clear < 4 {
+            quiet += 1;
+            if quiet == 2 || pieces.len() == 1 {
+                return Found::NoNotes;
             }
         }
-        best
-    };
-    let measure = |here: &[Vec<f32>]| -> (Vec<(Vec<f32>, Vec<f32>)>, Vec<f32>) { (here.iter().map(|h| spectrum(h)).collect(), here.iter().map(|h| dot(&h[AWAY..AWAY + LENGTH], &h[AWAY..AWAY + LENGTH]).max(1e-9)).collect()) };
-    // sure is what explains a good part of several places: chance gives any sound a few hundredths
-    let worth = |found: &[(f32, usize, usize, f32)]| found.iter().map(|f| (f.0 - 0.12).max(0.)).sum::<f32>();
-    let (spectra, energy) = measure(&here);
-    let first = together(all.len(), |i| if loaded[i].is_some() { worth(&look(&spectra, &energy, i)) } else { 0. });
-    let mut open: Vec<usize> = (0..all.len()).filter(|&i| first[i] > 0.3).collect();
-    open.sort_by(|&a, &b| first[b].total_cmp(&first[a]));
-    open.truncate(150);
-    let mut chosen = Vec::new();
-    while chosen.len() < most && !open.is_empty() {
-        let (spectra, energy) = measure(&here);
-        let found = together(open.len(), |o| look(&spectra, &energy, open[o]));
-        let (o, value) = (0..open.len()).map(|o| (o, worth(&found[o]))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-        let clear = found[o].iter().filter(|f| f.0 > 0.25).count();
-        if std::env::var_os("SHOW").is_some() {
-            eprintln!("effect {} worth {value:.2} clear at {clear} of {} (best {:.2})", all[open[o]].0, here.len(), found[o].iter().map(|f| f.0).fold(0., f32::max));
+        if crate::lab::num("SHOW", 0.) > 0. {
+            eprintln!("heard {clear} clear sounds of {}", found.len());
         }
-        if value < 0.6 || clear < 2 {
-            break;
-        }
-        let i = open.remove(o);
-        for (here, &(share, key, lag, volume)) in here.iter_mut().zip(&found[o]) {
-            if share > 0.12 && let Some(wave) = wave(i, key) {
-                add(&mut here[lag..], &wave, -volume);
+        for f in found.iter().filter(|f| f.sure > 0.8) {
+            let key = 12. * f.pitch.log2();
+            let note = ears.files(f.sound).iter().any(|file| file.starts_with("minecraft/note/") || file.starts_with("note ") || file == ORB_FILE);
+            if note {
+                notes += 1;
+            }
+            // on a key of a note block, about
+            if note || f.sure < 0.9 || (key - key.round()).abs() > 0.35 || key.abs() > 12.4 {
+                continue;
+            }
+            match heard.iter_mut().find(|h| h.0 == f.sound) {
+                Some(h) => (h.1, h.2) = (h.1 + 1, h.2 + f.proof),
+                None => heard.push((f.sound, 1, f.proof)),
             }
         }
-        chosen.push(Effect { file: all[i].0.clone(), sound: loaded[i].clone().unwrap() });
     }
-    chosen
+    if notes < 3 * pieces.len() {
+        return Found::NoNotes;
+    }
+    heard.retain(|h| h.1 >= 2);
+    heard.sort_by(|a, b| b.2.total_cmp(&a.2));
+    heard.truncate(8);
+    if crate::lab::num("SHOW", 0.) > 0. {
+        heard.iter().for_each(|h| eprintln!("effect {:?} {} times, proof {:.0}", ears.files(h.0), h.1, h.2));
+    }
+    Found::Effects(heard.iter().map(|h| Effect { file: ears.files(h.0)[0].clone(), sound: ears.sound(h.0).to_vec() }).collect())
 }

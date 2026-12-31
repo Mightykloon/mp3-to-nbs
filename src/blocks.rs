@@ -65,6 +65,17 @@ pub enum Heard {
     Stopped,
 }
 
+/// What may be left of a loud other sound because it isn't quite as it is known, as a share of its energy.
+const INEXACT: f32 = 0.003;
+
+/// The instruments that are noise: bass drum, snare and click.
+const DRUMS: std::ops::RangeInclusive<usize> = 2..=4;
+
+/// Whether a sound of the bank is one that no note block has.
+fn is_effect(i: usize) -> bool {
+    i / KEYS > ORB
+}
+
 /// Every instrument's sound on every key: number `instrument * KEYS + key`.
 struct Bank {
     count: usize,
@@ -115,29 +126,51 @@ const LAST: [Round; 3] = [
     Round { floor: 0.001, share: 0.004, stands_out: 0.04, apart: 500 },
 ];
 
-/// Finds the note blocks in a recording. `sounds` are those of [`crate::sounds::load`]. `strict` above 0 leaves out more of the
+/// Finds the note blocks in a recording. `library` is that of [`crate::sounds::load`]. `strict` above 0 leaves out more of the
 /// quiet notes, below 0 fewer.
 pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(f32) -> bool + Sync)) -> Heard {
     let sides = together(2, |i| sharpen(&[vec![0.; FRONT], resample([&audio.left, &audio.right][i], audio.rate, RATE)].concat()));
     let whole: Vec<f32> = sides[0].iter().zip(&sides[1]).map(|(l, r)| (l + r) / 2.).collect();
-    let loud = loudness(&whole);
-    if loud <= 0. {
+    if loudness(&whole) <= 0. {
         return Heard::Other;
     }
-    let mut bank = Bank::new(&library.notes);
-    if !progress(0.05) {
-        return Heard::Stopped;
+    let energy = dot(&whole, &whole);
+    let clear = |b: &Beginning| (b.pace.as_ref().is_some_and(|p| p.sure() >= 0.5) || b.song.explained(&whole) >= 0.93) && b.good;
+    let Some(mut begun) = begin(&whole, library, &[], &|p| progress(0.4 * p)) else { return Heard::Stopped };
+    let mut own: Vec<Effect> = Vec::new();
+    // is there much that no note block explains?
+    if !clear(&begun) || dot(&begun.song.left, &begun.song.left) > 0.15 * energy {
+        let sure = clear(&begun);
+        match effects::find(audio, library, &|p| progress(0.4 + 0.1 * p)) {
+            effects::Found::Stopped => return Heard::Stopped,
+            effects::Found::NoNotes if !sure => return Heard::Other,
+            effects::Found::Effects(found) if !found.is_empty() || !sure => {
+                own = found;
+                let Some(again) = begin(&whole, library, &own, &|p| progress(0.5 + 0.1 * p)) else { return Heard::Stopped };
+                begun = again;
+            }
+            _ => (),
+        }
     }
-    if !bank.tune_to(&excerpts(&whole, 6, 12), loud) {
-        return Heard::Other;
-    }
-    let Some((mut song, mut pace)) = begin(&whole, &mut bank, loud, progress) else { return Heard::Stopped };
-    // the game's ticks are steady; where they aren't, the sounds must fit all the better
-    if pace.as_ref().is_none_or(|p| p.sure() < 0.5) && song.explained(&whole) < 0.93 {
-        return Heard::Other;
-    }
+    let Beginning { mut bank, mut song, mut pace, loud, .. } = begun;
     song.only_ticks(&bank, pace.as_ref());
     song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 4);
+    if crate::lab::num("EARLY", 2.) > 0. {
+        // noise fits only where it is exactly in tune
+        for (reach, step) in [(2., 0.25), (1., 0.125)].into_iter().take(crate::lab::num("EARLY", 2.) as usize) {
+            song.tune(&mut bank, 9000, reach, step);
+            song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 4);
+        }
+    }
+    if crate::lab::num("SHOW", 0.) > 0.
+        && let Some(found) = &pace
+    {
+        let parts = [0.25, 0.333, 0.417, 0.5, 0.583, 0.667, 0.75];
+        let t = std::time::Instant::now();
+        eprintln!("LEFT {:.4} of all", dot(&song.left, &song.left) / energy);
+        let gains = song.between(&bank, found, &parts);
+        eprintln!("GAINS {} in {:.1?}", parts.iter().zip(&gains).map(|(p, g)| format!("{p}: {:.4}", g)).collect::<Vec<_>>().join("  "), t.elapsed());
+    }
     if let Some(found) = &mut pace
         && let Some(by) = found.missing(&song.soft_starts(&bank, loud))
         && let Some(faster) = found.faster(by)
@@ -145,7 +178,7 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
         *found = faster;
     }
     for (i, round) in LAST.iter().enumerate() {
-        if !progress(0.6 + 0.12 * i as f32) {
+        if !progress(0.6 + 0.08 * i as f32) {
             return Heard::Stopped;
         }
         let floor = loud * round.floor;
@@ -158,43 +191,32 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
         }
         song.only_ticks(&bank, pace.as_ref());
         song.improve(&bank, floor, round.share, 4);
-        if i < crate::lab::num("RETUNE", 2.) as usize {
-            song.tune(&mut bank, crate::lab::num("LENGTH", 9000.) as usize, 1.5, 0.125);
+        if i < 2 {
+            song.tune(&mut bank, 9000, 1.5, 0.125);
             song.improve(&bank, floor, round.share, 2);
         }
     }
-    let num = crate::lab::num;
-    let mut own: Vec<Effect> = Vec::new();
-    for again in 0..num("JOINT", 3.) as usize {
-        let times = pace.as_ref().filter(|_| num("FILL", 1.) > 0.).map(|p| song.fill(&bank, p, loud * num("STRONG", 0.3) as f32));
-        song.offer(&bank, num("NEAR", 0.45));
+    for again in 0..3 {
+        if !progress(0.84 + 0.03 * again as f32) {
+            return Heard::Stopped;
+        }
+        // all ticks together, each with what plays around it
+        let times = pace.as_ref().map(|p| song.fill(&bank, p, loud * 0.3));
+        song.offer(&bank, 0.45);
         if let Some(times) = &times {
             song.retime(&bank, times);
         }
-        for _ in 0..num("SETTLE", 30.) as usize {
-            song.settle(&bank, 0);
-        }
-        song.drop_faint(&bank, loud * num("FAINT", 0.0002) as f32, num("BESIDE", 0.03) as f32);
-        for _ in 0..8 {
-            song.settle(&bank, 0);
-        }
+        (0..30).for_each(|_| song.settle(&bank, 0));
+        song.drop_faint(&bank, loud * 0.0001, 0.02);
+        (0..8).for_each(|_| song.settle(&bank, 0));
         song.settle(&bank, 2);
-        if again == 0 && num("EFFECTS", 1.) > 0. {
-            own = effects::find(&song.left, &song.unclear(48), library, &bank.cents[..KEYS], RATE, &sharpen, 8);
-            if !own.is_empty() {
-                bank.extend(own.iter().map(|e| e.sound.as_slice()));
-                song.playing.iter_mut().for_each(|p| p.resize(bank.count / KEYS, true));
-                song.improve(&bank, loud * LAST[1].floor, LAST[1].share, 0);
-                song.improve(&bank, loud * LAST[1].floor, LAST[1].share, 4);
-            }
-        }
         if again == 0 {
             song.tune(&mut bank, 9000, 1., 0.125);
             song.settle(&bank, 2);
         }
     }
     for _ in 0..2 {
-        song.drop_doubtful(&bank, num("DOUBT", 8.) as f32 * 2f32.powf(strict));
+        song.drop_doubtful(&bank, 8. * 2f32.powf(strict));
         song.settle(&bank, 2);
         song.settle(&bank, 0);
     }
@@ -204,74 +226,69 @@ pub fn listen(audio: &Audio, library: &Library, strict: f32, progress: &(dyn Fn(
     if !progress(0.95) {
         return Heard::Stopped;
     }
-    if let Ok(p) = std::env::var("PROBE") {
-        // PROBE=from,to,sound,...: puts the soft notes of these sounds back and shows where they begin
-        let v: Vec<f64> = p.split(',').map(|v| v.parse().unwrap()).collect();
-        let sounds: Vec<usize> = v[2..].iter().map(|s| *s as usize).collect();
-        let mut left = song.left.clone();
-        let loudest = song.strikes.iter().flat_map(|s| &s.notes).filter(|n| sounds.contains(&n.0)).map(|n| n.1).fold(0f32, f32::max);
-        for s in &song.strikes {
-            put(&mut left, 0, &bank, &Strike { at: s.at, notes: s.notes.iter().filter(|n| sounds.contains(&n.0) && n.1 < 0.45 * loudest).copied().collect() }, 1.);
-        }
-        let mut chord = vec![0f32; 2600];
-        sounds.iter().for_each(|&s| add(&mut chord, &bank.waves[0][s], 1.));
-        let power = dot(&chord, &chord);
-        let (a, b) = ((v[0] * RATE as f64) as usize, (v[1] * RATE as f64) as usize);
-        let fit: Vec<f32> = (a..b).map(|at| dot(&left[at..at + 2600], &chord) / power / loudest).collect();
-        let mut last = a as f64 / RATE as f64;
-        for i in 300..fit.len() - 300 {
-            if fit[i] > 0.05 && fit[i - 300..i + 300].iter().all(|f| *f <= fit[i]) {
-                let t = (a + i) as f64 / RATE as f64;
-                eprint!("{:.3}(+{:.0} ms, {:.2}) ", t, (t - last) * 1000., fit[i]);
-                last = t;
-            }
-        }
-        eprintln!();
-        eprintln!("strikes {}", song.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, s.notes.iter().map(|n| n.1).fold(0f32, f32::max))).filter(|s| s.0 > v[0] && s.0 < v[1]).map(|s| format!("{:.3}({:.2})", s.0, s.1 / loudest)).collect::<Vec<_>>().join(" "));
-    }
-    if let Some(to) = std::env::var_os("LEFT") {
-        let raw = |x: &[f32]| x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        std::fs::write(std::path::Path::new(&to).with_extension("left"), raw(&song.left)).unwrap();
-        std::fs::write(std::path::Path::new(&to).with_extension("whole"), raw(&whole)).unwrap();
-        std::fs::write(std::path::Path::new(&to).with_extension("starts"), song.strikes.iter().map(|s| format!("{}\n", s.at)).collect::<String>()).unwrap();
-        std::fs::write(std::path::Path::new(&to).with_extension("cents"), (0..bank.count).map(|i| format!("{} {} {:.1} {}\n", i / KEYS, i % KEYS + 33, bank.cents[i], song.strikes.iter().flat_map(|s| &s.notes).filter(|n| n.0 == i).count())).collect::<String>()).unwrap();
-        eprintln!("explained {:.4}", 1. - dot(&song.left, &song.left) / dot(&whole, &whole));
-    }
     let volumes = song.volumes(&bank, &sides);
     let own = std::iter::once(ORB_FILE.to_string()).chain(own.into_iter().map(|e| e.file)).collect();
     Heard::Tune(written(&song, &volumes, pace.as_ref(), own, 0.04 * 2f32.powf(strict)))
 }
 
+/// What the first rounds find.
+struct Beginning {
+    bank: Bank,
+    song: Song,
+    pace: Option<Paces>,
+    /// The energy in a tenth of a second where the notes are loud.
+    loud: f32,
+    /// Whether some places are exactly like a sound of the bank.
+    good: bool,
+}
+
 /// The first rounds: the clear notes, the exact tuning, which instruments play, and the pace. None if `progress` stopped it.
-fn begin(sound: &[f32], bank: &mut Bank, loud: f32, progress: &(dyn Fn(f32) -> bool + Sync)) -> Option<(Song, Option<Paces>)> {
-    let mut song = Song::new(sound.to_vec(), bank.count / KEYS);
+fn begin(whole: &[f32], library: &Library, own: &[Effect], progress: &(dyn Fn(f32) -> bool + Sync)) -> Option<Beginning> {
+    let sounds: Vec<&[f32]> = library.notes.iter().map(Vec::as_slice).chain(own.iter().map(|e| e.sound.as_slice())).collect();
+    let mut bank = Bank::new(&sounds);
+    let mut loud = loudness(whole);
+    if !progress(0.1) {
+        return None;
+    }
+    let good = bank.tune_to(&excerpts(whole, 6, 12), loud);
+    let mut song = Song::new(whole.to_vec(), bank.count / KEYS);
+    if !own.is_empty() {
+        // they may be far louder than the notes, which shall be measured by themselves
+        let round = &FIRST[0];
+        song.playing.iter_mut().for_each(|p| p.iter_mut().enumerate().for_each(|(i, p)| *p = i > ORB));
+        song.find(&bank, loud * round.floor, round);
+        song.improve(&bank, loud * round.floor, round.share, 0);
+        song.improve(&bank, loud * round.floor, round.share, 12);
+        song.playing.iter_mut().for_each(|p| p.fill(true));
+        loud = loudness(&song.left);
+    }
     for (i, round) in FIRST.iter().enumerate() {
         let floor = loud * round.floor;
         for step in 0..3 {
-            if !progress(0.15 + 0.05 * (3 * i + step) as f32) {
+            if !progress(0.2 + 0.1 * (3 * i + step) as f32) {
                 return None;
             }
             match step {
-                0 => song.find(bank, floor, round),
-                1 => song.improve(bank, floor, round.share, 0),
-                _ => song.improve(bank, floor, round.share, 12),
+                0 => song.find(&bank, floor, round),
+                1 => song.improve(&bank, floor, round.share, 0),
+                _ => song.improve(&bank, floor, round.share, 12),
             }
         }
     }
-    if !progress(0.45) {
+    if !progress(0.85) {
         return None;
     }
-    song.tune(bank, 3300, 20., 0.5);
-    song.improve(bank, loud * FIRST[1].floor, FIRST[1].share, 2);
-    song.drop_doubtful(bank, 12.);
-    song.settle(bank, 2);
-    song.choose_instruments(bank, loud * 0.02);
-    if let Some(to) = std::env::var_os("STARTS") {
-        std::fs::write(&to, song.strikes.iter().map(|s| format!("{} {}\n", s.at as f64 / 2. / RATE as f64, s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum::<f32>() / loud)).collect::<String>()).unwrap();
-        std::process::exit(0);
+    song.tune(&mut bank, 3300, 20., 0.5);
+    song.improve(&bank, loud * FIRST[1].floor, FIRST[1].share, 2);
+    song.drop_doubtful(&bank, 12.);
+    song.settle(&bank, 2);
+    song.choose_instruments(&bank, loud * 0.02);
+    let pace = Paces::find(&song.starts(&bank), whole.len() as f64 / RATE as f64);
+    if crate::lab::num("SHOW", 0.) > 1. {
+        let starts = song.starts(&bank);
+        eprintln!("DBG pace {:?} of {} starts: {}", pace.as_ref().map(|p| (p.sure(), p.written(&[1., 2.]).1)), starts.len(), starts.iter().take(60).map(|s| format!("{:.3}/{:.1}", (s.0 - FRONT as f64 / RATE as f64 - 0.4) * 12., s.1 / loud.sqrt() as f64)).collect::<Vec<_>>().join(" "));
     }
-    let pace = Paces::find(&song.starts(bank), sound.len() as f64 / RATE as f64);
-    Some((song, pace))
+    Some(Beginning { bank, song, pace, loud, good })
 }
 
 /// Takes most of the low tones off: see [`EMPHASIS`].
@@ -320,26 +337,17 @@ fn energies(sound: &[f32]) -> Vec<f64> {
 }
 
 impl Bank {
-    fn new(sounds: &[Vec<f32>]) -> Self {
+    fn new(sounds: &[&[f32]]) -> Self {
         let pure = Self::pure(sounds);
         let count = pure.len();
         Self { count, pure, cents: vec![-4.; count], waves: Default::default(), products: Vec::new() }
     }
 
-    /// Takes in more sounds, off as much as the others are on the same keys.
-    fn extend<'a>(&mut self, sounds: impl Iterator<Item = &'a [f32]>) {
-        let sounds: Vec<Vec<f32>> = sounds.map(<[f32]>::to_vec).collect();
-        self.pure.extend(Self::pure(&sounds));
-        self.count = self.pure.len();
-        self.cents.extend_from_within(..sounds.len() * KEYS);
-        self.refresh();
-    }
-
     /// Sounds on all their keys.
-    fn pure(sounds: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    fn pure(sounds: &[&[f32]]) -> Vec<Vec<f32>> {
         together(sounds.len() * KEYS, |i| {
             let speed = 2f64.powf((i % KEYS) as f64 / 12. - 1.);
-            let mut wave = resample(&faster(&sounds[i / KEYS], speed), crate::sounds::RATE, RATE);
+            let mut wave = resample(&faster(sounds[i / KEYS], speed), crate::sounds::RATE, RATE);
             let top = wave.iter().fold(0f32, |m, v| m.max(v.abs()));
             while wave.last().is_some_and(|v| v.abs() < top * 0.001) {
                 wave.pop();
@@ -374,8 +382,8 @@ impl Bank {
         self.products[i * (self.count + 1)]
     }
 
-    /// Finds how much off the recording's keys are, from the places where one sound stands alone. False if these aren't its sounds:
-    /// then there may be some that are like them, but no perfect ones.
+    /// Finds how much off the recording's keys are, from the places where one sound stands alone. False if these don't seem to be its
+    /// sounds: then there may be some that are like them, but no perfect ones.
     fn tune_to(&mut self, sound: &[f32], loud: f32) -> bool {
         const SHORT: usize = 1300;
         const LONG: usize = 3300;
@@ -406,9 +414,7 @@ impl Bank {
         };
         // noise is never like other noise, but tones are easily alike
         let (noise, tones) = (best(true).first().map_or(0., |b| b.0), best(false).get(4).map_or(0., |b| b.0));
-        if noise < 0.4 && tones < 0.89 {
-            return false;
-        }
+        let good = noise >= 0.4 || tones >= 0.89;
         let found = together(self.count, |i| {
             let mut all = places[i].clone();
             all.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -453,7 +459,7 @@ impl Bank {
             };
         }
         self.refresh();
-        true
+        good
     }
 }
 
@@ -502,9 +508,6 @@ fn curved(tuned: &[Tuned], exact: bool) -> Vec<f32> {
             best.1
         })
         .collect();
-    if crate::lab::num("SHOW", 0.) > 0. {
-        eprintln!("curve {}", curve.iter().map(|c| format!("{c:.1}")).collect::<Vec<_>>().join(" "));
-    }
     let centre: Vec<f32> = (0..KEYS)
         .map(|key| {
             let all: Vec<&Tuned> = (key..tuned.len()).step_by(KEYS).filter(|i| !NOISE.contains(&(i / KEYS)) && i / KEYS != KICK).map(|i| &tuned[i]).collect();
@@ -594,8 +597,8 @@ fn thin(peaks: &mut Vec<Peak>, apart: usize) {
 }
 
 /// The few notes that together explain a place best. `products` are those of the recording there with every sound of the bank,
-/// `least` is the energy a note must explain that the others can't.
-fn choose(products: Vec<f32>, bank: &Bank, playing: &[bool], least: f32) -> Vec<(usize, f32)> {
+/// `least` is the energy a note must explain that the others can't, `noise` that of a drum: what is left of another sound is like one.
+fn choose(products: Vec<f32>, bank: &Bank, playing: &[bool], least: f32, noise: f32) -> Vec<(usize, f32)> {
     let n = bank.count;
     let row = |i: usize| &bank.products[i * n..][..n];
     let mut left = products;
@@ -622,13 +625,14 @@ fn choose(products: Vec<f32>, bank: &Bank, playing: &[bool], least: f32) -> Vec<
     let mut banned = vec![false; n];
     for _ in 0..2 * MOST {
         let gain = |i: usize| left[i].max(0.).powi(2) / bank.power(i);
-        let next = (0..n).filter(|&i| playing[i / KEYS] && !banned[i] && notes.iter().all(|s| s.0 != i)).max_by(|&a, &b| gain(a).total_cmp(&gain(b)));
-        let Some(next) = next.filter(|&i| gain(i) > least && notes.len() < MOST) else { break };
+        let enough = |i: usize| if DRUMS.contains(&(i / KEYS)) { least.max(noise) } else { least };
+        let next = (0..n).filter(|&i| playing[i / KEYS] && !banned[i] && notes.iter().all(|s| s.0 != i)).max_by(|&a, &b| (gain(a) / enough(a)).total_cmp(&(gain(b) / enough(b))));
+        let Some(next) = next.filter(|&i| gain(i) > enough(i) && notes.len() < MOST) else { break };
         notes.push((next, 0.));
         solve(&mut notes, &mut left);
         // what the others have made needless goes
-        while let Some((i, loss)) = (0..notes.len()).map(|i| (i, notes[i].1.powi(2) * own(&notes, i, bank))).min_by(|a, b| a.1.total_cmp(&b.1)) {
-            if loss >= least * 0.8 {
+        while let Some((i, loss)) = (0..notes.len()).map(|i| (i, notes[i].1.powi(2) * own(&notes, i, bank) / enough(notes[i].0))).min_by(|a, b| a.1.total_cmp(&b.1)) {
+            if loss >= 0.8 {
                 break;
             }
             let (gone, volume) = notes.remove(i);
@@ -719,17 +723,33 @@ impl Song {
         song.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, (s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum::<f32>() / loud).sqrt() as f64)).collect()
     }
 
-    /// The places of the strikes that leave the most unexplained, in samples.
-    fn unclear(&self, count: usize) -> Vec<usize> {
-        let energy = energies(&self.left);
-        let mut all: Vec<(f64, usize)> = self.strikes.iter().map(|s| s.at / 2).map(|at| (energy[(at + 1500).min(self.left.len())] - energy[at.min(self.left.len())], at)).collect();
-        all.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // half of them the loudest, the others from everywhere among the louder half: the quieter sounds are to be found too
-        let some = all.len() / 2 / (count / 2).max(1);
-        let mut places: Vec<usize> = all.iter().take(count / 2).chain(all.iter().take(all.len() / 2).skip(count / 2).step_by(some.max(1))).map(|p| p.1).collect();
-        places.sort_unstable();
-        places.dedup();
-        places
+    /// How much more of the recording is explained if there are also strikes a part of the way between every two ticks, for each of
+    /// some parts. On ticks that are missing it is far more than where nothing begins.
+    fn between(&self, bank: &Bank, pace: &Paces, parts: &[f64]) -> Vec<f32> {
+        // some of the song is enough: from its middle, as it plays there with all it has
+        const LONG: usize = 24 * RATE as usize;
+        let from = (self.left.len().saturating_sub(LONG)) / 2;
+        let to = (from + LONG).min(self.left.len());
+        let strikes: Vec<Strike> = self.strikes.iter().filter(|s| (from..to).contains(&(s.at / 2))).map(|s| Strike { at: s.at - 2 * from, notes: s.notes.clone() }).collect();
+        let ticks: Vec<f64> = pace.all(self.left.len() as f64 / RATE as f64).iter().map(|t| t.0 * RATE as f64 - from as f64).collect();
+        let explained = |part: Option<f64>| {
+            let mut song = Song { left: self.left[from..to].to_vec(), strikes: strikes.clone(), playing: self.playing.clone() };
+            if let Some(part) = part {
+                let new = ticks.windows(2).map(|t| t[0] + part * (t[1] - t[0])).filter(|at| *at >= 0. && *at + 2000. < LONG as f64);
+                song.strikes.extend(new.map(|at| Strike { at: (2. * at) as usize, notes: Vec::new() }));
+                song.strikes.sort_by_key(|s| s.at);
+            }
+            let old: std::collections::HashSet<usize> = strikes.iter().map(|s| s.at).collect();
+            song.offer(bank, 0.45);
+            // what is left of noise is like noise wherever that is put
+            song.strikes.iter_mut().filter(|s| !old.contains(&s.at)).for_each(|s| s.notes.retain(|n| !DRUMS.contains(&(n.0 / KEYS)) && !is_effect(n.0)));
+            let times: Vec<Option<(f64, f64, f64)>> = song.strikes.iter().map(|s| (!old.contains(&s.at)).then_some((s.at as f64 / 2., 0.006 * RATE as f64, 0.003 * RATE as f64))).collect();
+            song.retime(bank, &times);
+            (0..12).for_each(|_| song.settle(bank, 0));
+            dot(&song.left, &song.left)
+        };
+        let without = explained(None);
+        parts.iter().map(|part| (without - explained(Some(*part))) / without).collect()
     }
 
     /// Gives every strike the notes that are played up to `seconds` from it, silent so far. A soft note that comes back on every tick
@@ -766,9 +786,6 @@ impl Song {
             middle(around.iter().filter(|s| (s.0 - at).abs() < 4.).map(|s| s.1).collect()).unwrap_or(0.)
         };
         let usual = (1.5 * middle(together(sure.len(), |i| (sure[i].1 - off(sure[i].0)).abs())).unwrap_or(0.004)).clamp(0.0005, 0.01);
-        if crate::lab::num("SHOW", 0.) > 0. {
-            eprintln!("{} clear strikes, usually {:.1} ms off", sure.len(), usual * 1000.);
-        }
         let taken: std::collections::HashSet<(usize, i64)> = self.strikes.iter().map(|s| pace.nearest(second(s)).0).collect();
         let ticks = pace.all(self.left.len() as f64 / RATE as f64);
         let near = ticks.first().map_or(0.0125, |t| t.1);
@@ -799,8 +816,7 @@ impl Song {
             (re, im)
         });
         // the strikes are looked at each for itself, with the others as they were
-        let color = crate::lab::num("COLOR", 6.) as f32;
-        let found = together(self.strikes.len(), |i| {
+                let found = together(self.strikes.len(), |i| {
             let s = &self.strikes[i];
             let (should, near, usual) = times[i]?;
             if s.notes.is_empty() {
@@ -847,7 +863,7 @@ impl Song {
                 })
                 .collect();
             let best = gains.iter().copied().fold(0f32, f32::max);
-            let noise = (dot(&here[..LENGTH], &here[..LENGTH]) - best).max(1e-9) / LENGTH as f32 * color;
+            let noise = (dot(&here[..LENGTH], &here[..LENGTH]) - best).max(1e-9) / LENGTH as f32 * 6.;
             let score = |t: usize| gains[t] / (2. * noise) - ((from + t) as f32 - should as f32).powi(2) / (2. * (usual * usual) as f32);
             (0..=reach).max_by(|&a, &b| score(a).total_cmp(&score(b))).map(|t| 2 * (from + t))
         });
@@ -865,7 +881,7 @@ impl Song {
     fn drop_faint(&mut self, bank: &Bank, floor: f32, share: f32) {
         for i in 0..self.strikes.len() {
             let energy = |n: &(usize, f32)| n.1 * n.1 * bank.power(n.0);
-            let top = self.strikes[i].notes.iter().map(energy).fold(0f32, f32::max);
+            let top = self.strikes[i].notes.iter().filter(|n| !is_effect(n.0)).map(energy).fold(0f32, f32::max);
             let (stay, go) = self.strikes[i].notes.iter().partition(|n| energy(n) >= floor.max(share * share * top));
             let gone = Strike { at: self.strikes[i].at, notes: go };
             put(&mut self.left, 0, bank, &gone, 1.);
@@ -926,10 +942,13 @@ impl Song {
             return;
         }
         if let Some((floor, share)) = anew {
-            let around = &here[..here.len().min(RATE as usize / 10)];
+            // a loud sound of another kind doesn't make the notes beside it less clear
+            let mut around = here[..here.len().min(RATE as usize / 10)].to_vec();
+            strike.notes.iter().filter(|n| is_effect(n.0)).for_each(|n| add(&mut around, &waves[n.0], -n.1));
+            let loud: f32 = strike.notes.iter().filter(|n| is_effect(n.0)).map(|n| n.1 * n.1 * bank.power(n.0)).sum();
             let part = ((from as f64 / RATE as f64 / PART) as usize).min(self.playing.len() - 1);
             let all = waves.iter().map(|w| dot(here, w)).collect();
-            strike.notes = choose(all, bank, &self.playing[part], floor.max(share * dot(around, around)));
+            strike.notes = choose(all, bank, &self.playing[part], floor.max(share * dot(&around, &around)), INEXACT * loud);
         } else {
             let products = products(strike.at, &strike.notes);
             fit(&mut strike.notes, &products, bank, 20);
@@ -948,22 +967,26 @@ impl Song {
             let mut all = uses[i].clone();
             all.sort_by(|a, b| b.0.total_cmp(&a.0));
             let n = length.min(bank.waves[0][i].len());
+            // a wrong tuning is as good as the right one if the strike is off too: it is tried a little earlier and later
+            let slide = 4;
             let places: Vec<(usize, Vec<f32>)> = all
                 .iter()
-                .filter(|(_, at)| at / 2 + n < self.left.len())
+                .filter(|(_, at)| *at >= slide && (at + slide) / 2 + n < self.left.len())
                 .take(16)
                 .map(|&(volume, at)| {
+                    let first = (at - slide) / 2;
+                    let mut alone = self.left[first..(at + slide) / 2 + n].to_vec();
                     let (from, waves) = bank.at(at);
-                    let mut alone = self.left[from..from + n].to_vec();
-                    add(&mut alone, &waves[i], volume);
-                    (at % 2, alone)
+                    add(&mut alone[from - first..], &waves[i], volume);
+                    ((at - slide) % 2, alone)
                 })
                 .collect();
             let old = bank.cents[i];
             let fit = |cents: f32| {
                 let waves = detuned(&bank.pure[i], cents);
                 let power = dot(&waves[0][..n.min(waves[0].len())], &waves[0]);
-                places.iter().map(|(half, alone)| dot(alone, &waves[*half]).max(0.).powi(2)).sum::<f32>() / power * (1. - (cents - old).abs() * 0.0003)
+                let best = |half: usize, alone: &[f32]| (half..=half + 2 * slide).map(|h| dot(&alone[h / 2..][..n], &waves[h % 2])).fold(0f32, f32::max);
+                places.iter().map(|(half, alone)| best(*half, alone).powi(2)).sum::<f32>() / power * (1. - (cents - old).abs() * 0.0003)
             };
             if places.is_empty() {
                 return Tuned { cents: old, sure: 0., fits: Vec::new() };
@@ -972,7 +995,7 @@ impl Song {
             let all: Vec<f32> = tries.iter().map(|&c| fit(c)).collect();
             let best = (0..all.len()).max_by(|&a, &b| all[a].total_cmp(&all[b])).unwrap();
             // sure if it fits well there and worse a little beside
-            let own: f32 = places.iter().map(|(_, alone)| dot(alone, alone)).sum();
+            let own: f32 = places.iter().map(|(_, alone)| dot(&alone[..n], alone)).sum();
             let count = places.len() as f32;
             let fits = tries.iter().zip(&all).map(|(&c, fit)| (c, fit / own.max(1e-12) * count)).collect();
             Tuned { cents: tries[best], sure: (all[best] / own.max(1e-12)).powi(2) * count, fits }
@@ -1023,9 +1046,9 @@ impl Song {
             (0..notes.len()).map(|n| (notes[n].0 / KEYS, notes[n].1.powi(2) * own(notes, n, bank))).collect::<Vec<_>>()
         });
         for (s, each) in self.strikes.iter().zip(&each) {
-            let whole: f32 = s.notes.iter().map(|n| n.1 * n.1 * bank.power(n.0)).sum();
+            let whole: f32 = s.notes.iter().filter(|n| !is_effect(n.0)).map(|n| n.1 * n.1 * bank.power(n.0)).sum();
             let part = ((s.at as f64 / 2. / RATE as f64 / PART) as usize).min(worth.len() - 1);
-            for &(instrument, energy) in each {
+            for &(instrument, energy) in each.iter().filter(|e| e.0 <= ORB) {
                 worth[part][instrument].0 += energy;
                 worth[part][instrument].1 += f32::from(energy > clear && energy > 0.12 * whole);
             }
@@ -1034,7 +1057,7 @@ impl Song {
             let near = &worth[part.saturating_sub(1)..(part + 2).min(worth.len())];
             let sum: Vec<(f32, f32)> = (0..count).map(|i| near.iter().fold((0., 0.), |s, w| (s.0 + w[i].0, s.1 + w[i].1))).collect();
             let all = sum.iter().fold((0., 0.), |s, w| (s.0 + w.0, s.1 + w.1));
-            self.playing[part] = sum.iter().map(|w| w.0 >= 0.012 * all.0 || w.0 >= 0.005 * all.0 && w.1 >= 0.02 * all.1).collect();
+            self.playing[part] = sum.iter().enumerate().map(|(i, w)| i > ORB || w.0 >= 0.012 * all.0 || w.0 >= 0.005 * all.0 && w.1 >= 0.02 * all.1).collect();
         }
     }
 
@@ -1058,7 +1081,12 @@ impl Song {
 
     /// When strikes begin, in seconds, and how strong they are, without the weak ones.
     fn starts(&self, bank: &Bank) -> Vec<(f64, f64)> {
-        let all: Vec<(f64, f64)> = self.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, s.notes.iter().map(|n| (n.1 * n.1 * bank.power(n.0)) as f64).sum::<f64>().sqrt())).collect();
+        // other sounds may be far louder than the notes: they count as much as a strike of these does
+        let energy = |s: &Strike, effects: bool| s.notes.iter().filter(|n| is_effect(n.0) == effects).map(|n| (n.1 * n.1 * bank.power(n.0)) as f64).sum::<f64>().sqrt();
+        let mut notes: Vec<f64> = self.strikes.iter().map(|s| energy(s, false)).filter(|e| *e > 0.).collect();
+        notes.sort_by(f64::total_cmp);
+        let usual = notes.get(notes.len() / 2).copied().unwrap_or(f64::MAX);
+        let all: Vec<(f64, f64)> = self.strikes.iter().map(|s| (s.at as f64 / 2. / RATE as f64, energy(s, false).max(energy(s, true).min(usual)))).collect();
         let mut sorted: Vec<f64> = all.iter().map(|s| s.1).collect();
         sorted.sort_by(f64::total_cmp);
         let strong = sorted.get(sorted.len() * 9 / 10).map_or(0., |s| s * 0.2);
